@@ -264,9 +264,9 @@ dependencies = [
 
 [[package]]
 name = "fuzzy-datetime"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1907bfc8b2a43ecd99442d9087dd840d84b173fd5a1f1c651684b51547a63f0f"
+checksum = "75ce7ea1ee492dc7f4ebba68456e116527cd23b0683b9588e963afab8f6afd55"
 dependencies = [
  "chrono",
  "simple-string-patterns",

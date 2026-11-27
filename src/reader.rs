@@ -990,10 +990,17 @@ where
     }
 }
 
+/// A blank cell is never a date or time: fuzzy-datetime fills every missing component
+/// with a default, so an empty string would otherwise come back as "2000-01-01" (or
+/// "00:00:00"), indistinguishable from a real value. It takes the column's default, or
+/// null, exactly as an unparseable cell does.
 fn process_date_value<F>(value: &str, def_val: Option<Value>, date_fn: F) -> Value
 where
     F: Fn(&str) -> Option<String>,
 {
+    if value.trim().is_empty() {
+        return def_val.unwrap_or(Value::Null);
+    }
     if let Some(date_str) = date_fn(value) {
         string_value(&date_str)
     } else {
@@ -1910,6 +1917,18 @@ mod tests {
             workbook_cell_to_value(&cell, &row_opts, 0),
             Value::String("09:15".to_string())
         );
+    }
+
+    #[test]
+    fn test_blank_cell_in_a_date_or_time_column_is_null_or_the_default() {
+        for format in [Format::Date, Format::DateTime, Format::DateTimeSimple, Format::Time, Format::Hm] {
+            for blank in ["", "  "] {
+                assert_eq!(process_string_value(blank, format.clone(), None), Value::Null, "{format} {blank:?}");
+            }
+            let fallback = Some(Value::String("unknown".to_string()));
+            assert_eq!(process_string_value("", format.clone(), fallback), Value::String("unknown".to_string()), "{format}");
+        }
+        assert_eq!(process_string_value("2024-01-02", Format::Date, None), Value::String("2024-01-02".to_string()));
     }
 
     #[test]

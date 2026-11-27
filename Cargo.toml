@@ -20,7 +20,7 @@ calamine = { version = "0.36.0", features = ["chrono", "dates"] }
 chrono = "^0.4.45"
 csv = "1.4"
 enclose-strings = { version = "0.3.0", features = ["extract"] }
-fuzzy-datetime = "0.1.4"
+fuzzy-datetime = "0.1.5"
 heck = "0.5"
 indexmap = { version = "^2.14.0", features = ["serde"] }
 serde = { version = "1.0", features = ["derive", "serde_derive"] }
