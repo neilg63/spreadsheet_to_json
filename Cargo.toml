@@ -2,7 +2,7 @@
 name = "spreadsheet-to-json"
 description = "Asynchronous conversion of Excel and OpenDocument spreadsheets as well as CSV and TSV files to JSON or JSONL"
 repository = "https://github.com/neilg63/spreadsheet_to_json"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 categories = ["data-structures", "parsing", "text-processing"]
 license = "MIT"
@@ -16,17 +16,22 @@ alphanumeric = { version = "0.2.0", features = ["cell_analysis"] }
 is-truthy = "0.1.2"
 simple-string-patterns = "0.4.0"
 to_segments = "^0.1.2"
-calamine = { version = "0.36.0", features = ["chrono", "dates"] }
+calamine = { version = "0.38.0", features = ["chrono", "dates"] }
+# These already come with calamine, at these versions and with these features: they are
+# named here only for the ODS repair in src/ods_repair.rs, and add no crates of their own.
+crc32fast = "1.5"
+quick-xml = "0.42"
+zip = { version = "9.0", default-features = false, features = ["deflate"] }
 chrono = "^0.4.45"
 csv = "1.4"
 enclose-strings = { version = "0.3.0", features = ["extract"] }
 fuzzy-datetime = "0.1.5"
 heck = "0.5"
-indexmap = { version = "^2.14.0", features = ["serde"] }
+indexmap = { version = "^2.14", features = ["serde"] }
 serde = { version = "1.0", features = ["derive", "serde_derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = ">=1.52.0, <2.0.0", features = ["full"] }
 
 [dev-dependencies]
-rust_xlsxwriter = "0.89"
+rust_xlsxwriter = "0.104"
 

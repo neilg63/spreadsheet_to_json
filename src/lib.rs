@@ -2,6 +2,7 @@ pub mod options;
 pub mod headers;
 pub mod data_set;
 mod detect;
+mod ods_repair;
 pub mod reader;
 pub use is_truthy;
 pub mod helpers;

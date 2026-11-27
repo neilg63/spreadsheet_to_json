@@ -1,4 +1,5 @@
-use calamine::{open_workbook_auto, Data, Reader, Sheets};
+use calamine::{Data, Reader, Sheets};
+use crate::ods_repair::open_workbook;
 use csv::{ReaderBuilder, StringRecord};
 use heck::ToSnakeCase;
 use indexmap::IndexMap;
@@ -109,7 +110,7 @@ pub async fn read_workbook_core<'a>(
     save_opt: Option<SaveRowFn>,
     out_ref: Option<&str>,
 ) -> Result<ResultSet, GenericError> {
-    if let Ok(mut workbook) = open_workbook_auto(path_data.path()) {
+    if let Some(mut workbook) = open_workbook(path_data.path()) {
         let max_rows = opts.max_rows();
         let (selected_names, sheet_names, _sheet_indices) =
             match_sheet_name_and_index(&mut workbook, opts);
@@ -1154,7 +1155,7 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
 pub async fn read_workbook_sheet_info<'a>(
     path_data: &PathData<'a>,
 ) -> Result<IndexMap<String, usize>, GenericError> {
-    if let Ok(mut workbook) = open_workbook_auto(path_data.path()) {
+    if let Some(mut workbook) = open_workbook(path_data.path()) {
         let mut im: IndexMap<String, usize> = IndexMap::new();
         for name in workbook.sheet_names() {
             if let Ok(range) = workbook.worksheet_range(&name) {
