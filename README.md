@@ -31,7 +31,8 @@ It supports the following formats:
 - Can identify truthy text or number cells and convert them to booleans
 - Can save large files asynchronously
 - Can reshape output beyond flat key/value pairs -- nested objects, dynamic-keyed groups, or arrays of objects -- via `KeySegment` (see [Nested output](#nested-output) below), buildable either in Rust or from a plain JSON payload for non-Rust client crates
-- Can drop null-valued keys from output recursively via `RowOptionSet::omit_null_values`, instead of emitting `"key": null`
+- Can drop the keys of empty cells (null or empty text) from output recursively via `RowOptionSet::omit_null_values`, instead of emitting `"key": null` or `"key": ""`
+- Can settle what one column does where it is empty -- left out, or kept against the row-wide option -- via a column's `empty_output`
 
 ## Core Options
 
@@ -48,7 +49,9 @@ Options can be set by instantiating `OptionSet::new("path/to/spreadsheet.xlsx")`
 - `override_headers(keys: &[&str])` Override matched or automatic column keys. More advanced column options will be detailed soon.
 - `override_columns(cols: &[Value])` Lets you override column settings, represented here as an array of `serde_json::Value` key/value objects, where :
   - `key`: overrides the header key,
-  - `format`: string | integer | float | d1 ... d8 | datetime | date | boolean | truthy | truthy:true_key,false_key 
+  - `format`: string | integer | float | d0 ... d8 | datetime | date | boolean | truthy | truthy:true_key,false_key 
+     - `integer` cuts the decimal part off: 1.999 becomes 1 and -1.999 becomes -1.
+     - `d0` rounds to the nearest whole number and gives an integer: 1.5 becomes 2, 1.499 becomes 1, -1.5 becomes -2.
      - `d1` to `d8` will round floats to the specified max. number of decimal places.
      - `boolean` will cast integer, floats >= 1 as true as well as the strings '1' and 'true', with < 1 and the strings `0` and `false` being false. If unmatched or empty the field value will be null.
      - `truthy` will cast common English-like abbreviations such as Y, Yes as true and N or No false
@@ -122,11 +125,38 @@ each building a small CSV in memory and running it through `process_spreadsheet_
 cargo run --example key_segment_nesting
 ```
 
-### Dropping null values
+### Dropping empty values
 
-`RowOptionSet::omit_null_values: bool` recursively strips any key whose value is JSON
-`null` from output -- through nested objects and arrays alike -- rather than emitting
-`"key": null`. *(Scope -- why empty strings and array elements are untouched: see `0.4.0`.)*
+`RowOptionSet::omit_null_values: bool` recursively strips any key whose cell was empty
+from output -- through nested objects and arrays alike -- rather than emitting
+`"key": null` or `"key": ""`. Empty means JSON `null` or an empty string, which is what
+an empty text cell reads as; a string of spaces, `0` and `false` are values and stay.
+Array elements are never removed. *(Empty strings were left in place before `0.5.3`.)*
+
+A column cast to `text` always gives a string: an empty cell there is `""`, in a
+workbook as in CSV, never `null`.
+
+### One column at a time: `empty_output`
+
+A column's `empty_output` (`"empty_output": "skip"` in `override_columns`, or
+`Column::set_empty_output(EmptyOutput::Skip)`) settles whether its key is written in a
+row where its cell is empty, whatever `omit_null_values` says:
+
+| Value | The key is left out |
+|---|---|
+| `auto` (the default) | where `omit_null_values` is set and the value is `null` or `""`, unless the column has a `default` |
+| `skip` | where the cell holds no value of the column's type |
+| `omit_null` | only where the value is `null` after conversion; `""` stays |
+| `keep` | never, even with `omit_null_values` set |
+
+For `skip`, what counts as no value follows the `format`:
+
+- `integer`, `float`, `d0` ... `d8`: anything that is not a number, so a blank cell and `n/a` alike.
+- `boolean`, `truthy`: anything that is not true or false.
+- everything else, text and dates included: `null` or an empty string. A string of spaces is a value.
+
+A `default` is the column's own answer to an empty cell: `omit_null_values` never
+applies to a column that has one. Filter rules run before any column is left out and still see it.
 
 #### To do
 More details of options to come.

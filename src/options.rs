@@ -55,11 +55,13 @@ pub struct RowOptionSet {
     /// own `Format` override, or its own `datetime_mode` on a `Format::Auto` column, takes
     /// precedence over this row-wide default; see `Column::datetime_mode`.
     pub datetime_mode: DateTimeMode,
-    /// When set, any key whose value is JSON `null` is dropped from the row entirely
+    /// When set, any key whose cell was empty is dropped from the row entirely
     /// (recursively, through nested objects built via `KeySegment::Object`/`Array`/
-    /// `InnerObject` too) rather than being emitted as `"key": null`. Only ever targets
-    /// genuine `Value::Null` -- an empty string ("") is a different, deliberate value and
-    /// is left alone. Off by default: existing output is unchanged unless opted into.
+    /// `InnerObject` too) rather than being emitted as `"key": null` or `"key": ""`.
+    /// Empty means JSON `null` or an empty string, which is what an empty text cell
+    /// reads as. Off by default: existing output is unchanged unless opted into. For one
+    /// column at a time, see `Column::empty_output`; a column set to `EmptyOutput::Keep`
+    /// stays in the row whatever this says.
     pub omit_null_values: bool,
     pub filter_rules: Option<FilterCondition>,
     /// Dot-separated output paths to remove from the *final* row shape (after
@@ -568,7 +570,7 @@ pub enum Format {
     Auto,           // automatic interpretation
     Text,           // text
     Integer,        // integer only
-    Decimal(u8),    // decimal to stated precision
+    Decimal(u8),    // decimal to stated precision; 0 rounds to the nearest whole number, as an integer
     Float,          // f64
     Boolean,        // Boolean or  cast to boolean from integers
     Date,           // Interpret as date only
@@ -654,6 +656,8 @@ impl FromStr for Format {
         let fmt = match clean_key.as_str() {
             "s" | "str" | "string" | "t" | "txt" | "text" => Self::Text,
             "i" | "int" | "integer" => Self::Integer,
+            // no decimal places: the nearest whole number, as an integer
+            "d0" | "dec0" | "decimal0" => Self::Decimal(0),
             "d1" | "dec1" | "decimal1" => Self::Decimal(1),
             "d2" | "dec2" | "decimal2" => Self::Decimal(2),
             "d3" | "dec3" | "decimal3" => Self::Decimal(3),
@@ -767,6 +771,61 @@ fn datetime_mode_from_json(json: &Value) -> DateTimeMode {
     }
 }
 
+/// Nothing to show: `null`, an empty string, or a list holding nothing else (an empty
+/// list included), which is what a blank cell split into a list comes to.
+fn is_blank_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.iter().all(is_blank_value),
+        _ => false,
+    }
+}
+
+/// What a column does in a row where its cell is empty: whether the key is written at
+/// all. `Auto` leaves it to the row-wide `RowOptionSet::omit_null_values`; the others
+/// settle it for this column alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EmptyOutput {
+    /// Follow `RowOptionSet::omit_null_values`: left out where that is set and the value
+    /// is `null` or an empty string, written otherwise. A column with a `default` is
+    /// always written.
+    #[default]
+    Auto,
+    /// Left out where the cell holds no value of the column's type -- see
+    /// `Column::is_empty_value`. For text that is `null` or an empty string.
+    Skip,
+    /// Left out only where the value is `null` once the cell has been converted. An
+    /// empty string stays.
+    OmitNull,
+    /// Always written, even where `RowOptionSet::omit_null_values` would drop it.
+    Keep,
+}
+
+impl EmptyOutput {
+    /// From its snake_case name: `auto`, `skip`, `omit_null` (or `omit`), `keep`.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "skip" => Some(Self::Skip),
+            "omit_null" | "omit" => Some(Self::OmitNull),
+            "keep" => Some(Self::Keep),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EmptyOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Skip => "skip",
+            Self::OmitNull => "omit_null",
+            Self::Keep => "keep",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Column {
     /// Where a matched cell's value lands in the output row. `Some(KeySegment::Simple(_))`
@@ -788,6 +847,10 @@ pub struct Column {
     /// `RowOptionSet::datetime_mode` default when set to anything other than `Full`.
     pub datetime_mode: DateTimeMode,
     pub decimal_comma: bool,
+    /// Whether this column's key is written in a row where its cell is empty -- see
+    /// `EmptyOutput`. A `default` is applied first, so a column with one is never left
+    /// out for a blank cell.
+    pub empty_output: EmptyOutput,
 }
 
 impl Column {
@@ -851,6 +914,11 @@ impl Column {
                 break;
             }
         }
+        let empty_output = json
+            .get("empty_output")
+            .and_then(|v| v.as_str())
+            .and_then(EmptyOutput::from_key)
+            .unwrap_or_default();
         let mut col = if let Some(src) = source_key {
             Column::from_source_key_with_format(
                 src,
@@ -875,6 +943,7 @@ impl Column {
                 col.key = Some(segment);
             }
         }
+        col.empty_output = empty_output;
         col
     }
 
@@ -903,6 +972,48 @@ impl Column {
         self
     }
 
+    pub fn set_empty_output(mut self, val: EmptyOutput) -> Self {
+        self.empty_output = val;
+        self
+    }
+
+    /// Whether the row-wide `RowOptionSet::omit_null_values` passes this column by: it
+    /// is set to `EmptyOutput::Keep`, or it has a `default`, which is the caller's own
+    /// answer to an empty cell and is never overruled by the row-wide option.
+    pub fn holds_against_rowwide(&self) -> bool {
+        match self.empty_output {
+            EmptyOutput::Keep => true,
+            EmptyOutput::Auto => self.default.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether this column is left out of a row where its cell came to `value`.
+    /// `omit_rowwide` is `RowOptionSet::omit_null_values`, for a column on `Auto`.
+    pub fn leaves_out(&self, value: &Value, omit_rowwide: bool) -> bool {
+        let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(str::is_empty);
+        match self.empty_output {
+            EmptyOutput::Auto => omit_rowwide && self.default.is_none() && blank(value),
+            EmptyOutput::Skip => self.is_empty_value(value),
+            EmptyOutput::OmitNull => value.is_null(),
+            EmptyOutput::Keep => false,
+        }
+    }
+
+    /// Whether `value` is what this column reads when its cell has nothing of the
+    /// column's type in it. A column cast to a number is empty unless the value is a
+    /// number, and one cast to a boolean unless it is true or false: a blank cell and
+    /// one that could not be read (`n/a`) are the same thing there. Any other column,
+    /// text and dates included, is empty when the value is `null`, an empty string or a
+    /// list of nothing else; a string of spaces, `0` and `false` are values.
+    pub fn is_empty_value(&self, value: &Value) -> bool {
+        match self.format {
+            Format::Integer | Format::Decimal(_) | Format::Float => !value.is_number(),
+            Format::Boolean | Format::Truthy | Format::TruthyCustom(_) => !value.is_boolean(),
+            _ => is_blank_value(value),
+        }
+    }
+
     pub fn from_key_ref_with_format(
         key_opt: Option<&str>,
         format: Format,
@@ -918,6 +1029,7 @@ impl Column {
             default,
             datetime_mode,
             decimal_comma,
+            empty_output: EmptyOutput::Auto,
         }
     }
 
@@ -940,7 +1052,8 @@ impl Column {
           "format": self.format.to_string(),
           "default": self.default,
           "datetime_mode": self.datetime_mode.to_string(),
-          "decimal_comma": self.decimal_comma
+          "decimal_comma": self.decimal_comma,
+          "empty_output": self.empty_output.to_string()
         })
     }
 

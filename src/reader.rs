@@ -15,11 +15,11 @@ use crate::error::GenericError;
 use alphanumeric::*;
 use simple_string_patterns::SimpleMatch;
 use crate::headers::*;
-use crate::helpers::float_value;
+use crate::helpers::{float_value, rounded_value};
 use crate::helpers::string_value;
 use is_truthy::*;
-use crate::round_decimal::RoundDecimal;
 use crate::DateTimeMode;
+use crate::{Column, EmptyOutput};
 use crate::Extension;
 use to_segments::ToSegments;
 use crate::Format;
@@ -604,24 +604,48 @@ pub async fn read_csv_core<'a>(
     }
 }
 
-/// Applies `filter_rules` (if any) and then `omit_null_values` (if set), in that order.
+/// Builds the row, applying `filter_rules` (if any), then each column's `empty_output`,
+/// then `omit_null_values` (if set), in that order.
 /// Filtering always runs first: it needs the full, unstripped row, since a rule
-/// matching on a literal `null` couldn't see the key at all if null-omission had
-/// already removed it. Returns `None` when the row is filtered out -- shared by both
-/// the calamine and CSV row-building paths (see `workbook_row_to_map`/`csv_row_to_map`)
-/// so the two can't drift out of sync on ordering the way `omit_null_values` alone
-/// previously had (applied inline, separately, at each CSV call site).
-fn finalize_row(mut row_map: IndexMap<String, Value>, opts: &RowOptionSet) -> Option<IndexMap<String, Value>> {
-    if let Some(rules) = &opts.filter_rules {
-        if !rules.evaluate(&row_map) {
-            return None;
+/// matching on a literal `null` couldn't see the key at all if it had already been
+/// removed. Returns `None` when the row is filtered out -- shared by both the calamine
+/// and CSV row-building paths (see `workbook_row_to_map`/`csv_row_to_map`) so the two
+/// can't drift out of sync.
+///
+/// `omit_null_values` is one pass over the finished row, unless a column is set to
+/// `EmptyOutput::Keep` or has a default: the finished row no longer says which value came from which
+/// column, so the option is then applied to each of the other columns as the row is
+/// built, and the pass is not run.
+fn finalize_row(values: &[Value], headers: &[String], opts: &RowOptionSet) -> Option<IndexMap<String, Value>> {
+    let columns = Some(opts.columns.as_slice());
+    let keeps = opts.omit_null_values && opts.columns.iter().any(Column::holds_against_rowwide);
+    let build = |values: &[Value]| {
+        if keeps {
+            to_index_map_omitting(values, headers, columns)
+        } else {
+            to_index_map(values, headers, columns)
         }
-    }
+    };
+    let mut row_map = match &opts.filter_rules {
+        Some(rules) => {
+            // the rules see every column, including those about to be left out
+            let full = to_full_index_map(values, headers, columns);
+            if !rules.evaluate(&full) {
+                return None;
+            }
+            if keeps || opts.columns.iter().any(|c| c.empty_output != EmptyOutput::Auto) {
+                build(values)
+            } else {
+                full
+            }
+        }
+        None => build(values),
+    };
     for path in &opts.excluded_paths {
         let segments: Vec<&str> = path.iter().map(String::as_str).collect();
         exclude_nested_path(&mut row_map, &segments);
     }
-    if opts.omit_null_values {
+    if opts.omit_null_values && !keeps {
         omit_null_values(&mut row_map);
     }
     Some(row_map)
@@ -634,8 +658,7 @@ fn workbook_row_to_map(
     opts: &RowOptionSet,
     headers: &[String],
 ) -> Option<IndexMap<String, Value>> {
-    let row_map = to_index_map(&workbook_row_to_values(row, opts), headers, Some(&opts.columns));
-    finalize_row(row_map, opts)
+    finalize_row(&workbook_row_to_values(row, opts), headers, opts)
 }
 
 // CSV equivalent of `workbook_row_to_map` -- same finalize_row step, so the two row
@@ -647,8 +670,7 @@ fn csv_row_to_map(
     headers: &[String],
     opts: &RowOptionSet,
 ) -> Option<IndexMap<String, Value>> {
-    let row_map = to_index_map(row, headers, Some(&opts.columns));
-    finalize_row(row_map, opts)
+    finalize_row(row, headers, opts)
 }
 
 // Convert an array of row data to a vector of serde_json::Value objects
@@ -675,7 +697,12 @@ fn workbook_cell_to_value(cell: &Data, opts: &RowOptionSet, c_index: usize) -> V
         Data::DateTime(d) => process_excel_datetime_value(d, def_val, mode),
         Data::Bool(b) => Value::Bool(*b),
         Data::String(s) => process_string_value(s, format, def_val),
-        Data::Empty => def_val.unwrap_or(Value::Null),
+        // a text column always gives text: an empty cell is an empty string there, as it
+        // already is in CSV, so that what reads the rows can count on a string
+        Data::Empty => def_val.unwrap_or(match format {
+            Format::Text => Value::String(String::new()),
+            _ => Value::Null,
+        }),
         _ => Value::String(cell.to_string()),
     }
 }
@@ -704,7 +731,7 @@ fn process_float_value(value: f64, format: Format, def_val: Option<Value>) -> Va
         Format::Integer => Value::Number(Number::from_i128(value as i128).unwrap()),
         Format::Boolean => Value::Bool(value >= 1.0),
         Format::Text => Value::String(value.to_string()),
-        Format::Decimal(places) => float_value(value.round_decimal(places)),
+        Format::Decimal(places) => rounded_value(value, places),
         Format::Time | Format::Hm => decimal_to_hm_string(value)
             .map_or_else(|| def_val.unwrap_or(Value::Null), Value::String),
         _ => Value::Number(Number::from_f64(value).unwrap()),
@@ -937,7 +964,7 @@ fn process_string_value(value: &str, format: Format, def_val: Option<Value>) -> 
             v.is_truthy_custom(&opts)
         }),
         Format::Decimal(places) => {
-            process_numeric_value(value, def_val, |n| float_value(n.round_decimal(places)))
+            process_numeric_value(value, def_val, |n| rounded_value(n, places))
         }
         Format::Float => process_numeric_value(value, def_val, float_value),
         // Pre-existing gap, not new to Format::Array: process_string_value had no
@@ -980,10 +1007,39 @@ where
     }
 }
 
+/// Reads text written in scientific notation -- `1.5e3`, `6.02E23`, `-2.5e-7` -- as a
+/// number. Only for columns explicitly given a numeric format: in an `Auto` column the
+/// same text stays a string, since product codes and references such as `1E5` or `12E3`
+/// look exactly like it. The whole of the text has to be the number (a mantissa, `e` or
+/// `E`, and an exponent, with optional signs), so `3e` and `e5` are not numbers, and
+/// neither is anything too large for an `f64`. With `decimal_comma`, the mantissa's
+/// decimal mark is a comma: `1,5e3`.
+fn parse_scientific(text: &str, decimal_comma: bool) -> Option<f64> {
+    let text = text.trim();
+    let (mantissa, exponent) = text.split_once(['e', 'E'])?;
+    let mark = if decimal_comma { ',' } else { '.' };
+    let digits = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+    let (whole, fraction) = digits.split_once(mark).unwrap_or((digits, ""));
+    let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) {
+        return None;
+    }
+    let power = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+    if power.is_empty() || !all_digits(power) {
+        return None;
+    }
+    let number: f64 = if decimal_comma { text.replace(',', ".").parse().ok()? } else { text.parse().ok()? };
+    number.is_finite().then_some(number)
+}
+
 fn process_numeric_value<F>(value: &str, def_val: Option<Value>, numeric_fn: F) -> Value
 where
     F: Fn(f64) -> Value,
 {
+    // before to_first_number, which would stop at the "e" and read 1.5e3 as 1.5
+    if let Some(n) = parse_scientific(value, false) {
+        return numeric_fn(n);
+    }
     if let Some(n) = value.to_first_number::<f64>() {
         numeric_fn(n)
     } else {
@@ -1056,6 +1112,12 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
     // otherwise be misread as starting with a plain number ("2023") and fall through to
     // Value::Number instead of going through fuzzy-datetime at all.
     let def_val = col.and_then(|c| c.default.clone());
+    // a blank cell takes the column's default, whatever the column is cast to
+    if cell.trim().is_empty() {
+        if let Some(default) = def_val {
+            return default;
+        }
+    }
     match fmt {
         Format::Date => return process_date_value(cell, def_val, guess_date_string),
         Format::DateTime => return process_date_value(cell, def_val, guess_datetime_string),
@@ -1086,6 +1148,13 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
             return process_array_value(cell, element_format, separator)
         }
         _ => {}
+    }
+    // Scientific notation, in a column explicitly cast to a number: the sniffing below
+    // sees the letter and takes the whole cell for text.
+    if matches!(fmt, Format::Integer | Format::Decimal(_) | Format::Float) {
+        if let Some(number) = parse_scientific(cell, euro_num_mode) {
+            return process_float_value(number, fmt, def_val);
+        }
     }
     let has_number = cell.to_first_number::<f64>().is_some();
     // Strips a leading/trailing currency symbol or other decoration ("£1,999.99",
@@ -1127,7 +1196,7 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
                 }
                 Format::Decimal(places) => {
                     if let Some(f) = float_val.as_f64() {
-                        new_cell = float_value(f.round_decimal(places));
+                        new_cell = rounded_value(f, places);
                     }
                 }
                 _ => {
@@ -1580,6 +1649,208 @@ mod tests {
         let rows = process_spreadsheet_direct(&opts_omit).unwrap().to_vec();
         assert!(rows[0].get("status").is_none());
         assert_eq!(rows[0].get("title"), Some(&json!("Title 1")));
+    }
+
+    #[test]
+    fn test_d0_rounds_to_the_nearest_integer_where_int_truncates() {
+        let path = write_csv_fixture("rounding.csv", "label,cut,near\na,1.999,1.999\nb,1.5,1.5\nc,1.499,1.499\nd,-1.5,-1.5\ne,-1.999,-1.999\nf,7,7\ng,2.5e0,2.5e0\n");
+        let mut opts = OptionSet::new(&path);
+        opts.rows.columns = vec![
+            Column::from_source_key_with_format("cut", None, Format::Integer, None, DateTimeMode::Full, false),
+            Column::from_source_key_with_format("near", None, Format::from_str("d0").unwrap(), None, DateTimeMode::Full, false),
+        ];
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        let column = |key: &str| -> Vec<Value> { rows.iter().map(|row| row.get(key).cloned().unwrap()).collect() };
+        assert_eq!(column("cut"), vec![json!(1), json!(1), json!(1), json!(-1), json!(-1), json!(7), json!(2)]);
+        assert_eq!(column("near"), vec![json!(2), json!(2), json!(1), json!(-2), json!(-2), json!(7), json!(3)]);
+        // whole numbers, not 2.0
+        assert!(rows[0].get("near").unwrap().is_i64());
+
+        // number cells and text cells of a workbook round the same way
+        assert_eq!(process_float_value(1.5, Format::Decimal(0), None), json!(2));
+        assert_eq!(process_string_value("1.499", Format::Decimal(0), None), json!(1));
+        assert_eq!(process_float_value(1.96, Format::Decimal(1), None), json!(2.0));
+    }
+
+    #[test]
+    fn test_parse_scientific_takes_whole_numbers_with_an_exponent_only() {
+        assert_eq!(parse_scientific("1.5e3", false), Some(1500.0));
+        assert_eq!(parse_scientific(" 6.02E23 ", false), Some(6.02e23));
+        assert_eq!(parse_scientific("-2.5e-7", false), Some(-2.5e-7));
+        assert_eq!(parse_scientific("+1e+2", false), Some(100.0));
+        assert_eq!(parse_scientific(".5e1", false), Some(5.0));
+        assert_eq!(parse_scientific("1,5e3", true), Some(1500.0));
+        for not_a_number in ["1500", "1.5", "e5", "3e", "1.5e", "1.5e3kg", "1e5.5", "1,5e3", "abc", "", "1e999", "1.2.3e4", "--1e3"] {
+            assert_eq!(parse_scientific(not_a_number, false), None, "{not_a_number:?}");
+        }
+    }
+
+    #[test]
+    fn test_scientific_notation_is_a_number_only_in_columns_cast_to_one() {
+        let path = write_csv_fixture(
+            "scientific.csv",
+            "code,amount,count,rounded\n1E5,1.5e3,1.5e3,1.23456e2\n12E3,6.02E23,2e0,-2.5e-7\nA1,n/a,7,3\n",
+        );
+        let mut opts = OptionSet::new(&path);
+        opts.rows.columns = vec![
+            Column::from_source_key_with_format("amount", None, Format::Float, None, DateTimeMode::Full, false),
+            Column::from_source_key_with_format("count", None, Format::Integer, None, DateTimeMode::Full, false),
+            Column::from_source_key_with_format("rounded", None, Format::Decimal(2), None, DateTimeMode::Full, false),
+        ];
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        // left as it is, a code that happens to look like a number stays text
+        assert_eq!(rows[0].get("code"), Some(&json!("1E5")));
+        assert_eq!(rows[1].get("code"), Some(&json!("12E3")));
+        assert_eq!(rows[0].get("amount"), Some(&json!(1500.0)));
+        assert_eq!(rows[1].get("amount"), Some(&json!(6.02e23)));
+        assert_eq!(rows[0].get("count"), Some(&json!(1500)));
+        assert_eq!(rows[1].get("count"), Some(&json!(2)));
+        assert_eq!(rows[0].get("rounded"), Some(&json!(123.46)));
+        assert_eq!(rows[1].get("rounded"), Some(&json!(0.0)));
+        // plain numbers in the same columns read as before
+        assert_eq!(rows[2].get("count"), Some(&json!(7)));
+        assert_eq!(rows[2].get("rounded"), Some(&json!(3.0)));
+
+        // text cells of a workbook go the same way
+        assert_eq!(process_string_value("1.5e3", Format::Float, None), json!(1500.0));
+        assert_eq!(process_string_value("1.5e3", Format::Integer, None), json!(1500));
+        assert_eq!(process_string_value("2.5", Format::Float, None), json!(2.5));
+    }
+
+    #[test]
+    fn test_omit_null_values_row_option_drops_empty_text_cells_end_to_end() {
+        let path = write_csv_fixture("omit_empty_text.csv", "title,notes,qty\nTitle 1,,5\nTitle 2,kept,\n");
+
+        // default (off): an empty text cell is an empty string
+        let rows = process_spreadsheet_direct(&OptionSet::new(&path)).unwrap().to_vec();
+        assert_eq!(rows[0].get("notes"), Some(&json!("")));
+
+        // opted in: the key goes, in whichever column the cell is empty
+        let mut opts_omit = OptionSet::new(&path);
+        opts_omit.rows.omit_null_values = true;
+        let rows = process_spreadsheet_direct(&opts_omit).unwrap().to_vec();
+        assert!(rows[0].get("notes").is_none());
+        assert_eq!(rows[0].get("qty"), Some(&json!(5)));
+        assert_eq!(rows[1].get("notes"), Some(&json!("kept")));
+        assert!(rows[1].get("qty").is_none());
+    }
+
+    #[test]
+    fn test_a_column_is_left_out_of_rows_where_it_has_no_value_of_its_type() {
+        let path = write_csv_fixture(
+            "omit_empty_columns.csv",
+            "title,code,max_height,qty\nA,x1,1.23456789,5\nB,,n/a,\nC, ,0,0\n",
+        );
+        let opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "code", "format": "text", "empty_output": "skip"}),
+            json!({"source_key": "max_height", "format": "d6", "empty_output": "skip"}),
+            // not set: a blank cell stays in the row
+            json!({"source_key": "qty", "format": "integer"}),
+        ]);
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+
+        assert_eq!(rows[0].get("code"), Some(&json!("x1")));
+        assert_eq!(rows[0].get("max_height"), Some(&json!(1.234568)));
+        // blank text, and a number column holding text that is not a number
+        assert!(rows[1].get("code").is_none());
+        assert!(rows[1].get("max_height").is_none());
+        assert!(rows[1].contains_key("qty"));
+        // a space is text and zero is a number: both are values
+        assert_eq!(rows[2].get("code"), Some(&json!(" ")));
+        assert_eq!(rows[2].get("max_height"), Some(&json!(0.0)));
+    }
+
+    #[test]
+    fn test_a_default_fills_a_blank_cell_before_empty_output_looks_at_it() {
+        let path = write_csv_fixture("omit_empty_default.csv", "title,seen\nA,2026-01-02\nB,\n");
+        let opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "seen", "format": "date", "default": "1970-01-01", "empty_output": "skip"}),
+        ]);
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        assert_eq!(rows[1].get("seen"), Some(&json!("1970-01-01")));
+    }
+
+    #[test]
+    fn test_filter_rules_still_see_a_column_that_empty_output_leaves_out() {
+        use crate::filter::{ColumnMatch, FilterCondition, FilterMatch, MatchMode};
+
+        let path = write_csv_fixture("omit_empty_filter.csv", "title,code\nA,x1\nB,\n");
+        let mut opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "code", "format": "text", "empty_output": "skip"}),
+        ]);
+        opts.rows.filter_rules = Some(FilterCondition::Match(ColumnMatch::new(
+            "code",
+            FilterMatch::Exact(json!(""), MatchMode::Cs),
+        )));
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("title"), Some(&json!("B")));
+        assert!(rows[0].get("code").is_none());
+    }
+
+    #[test]
+    fn test_keep_holds_a_column_in_the_row_against_omit_null_values() {
+        let path = write_csv_fixture("empty_output_keep.csv", "title,code,notes,status\nA,,,maybe\n");
+        let mut opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "code", "format": "text", "empty_output": "keep"}),
+            json!({"source_key": "status", "format": "truthy", "empty_output": "keep"}),
+        ]);
+        opts.rows.omit_null_values = true;
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        // kept: an empty string for text, null for a truthy column that could not be read
+        assert_eq!(rows[0].get("code"), Some(&json!("")));
+        assert_eq!(rows[0].get("status"), Some(&json!(null)));
+        // every other column still goes
+        assert!(rows[0].get("notes").is_none());
+    }
+
+    #[test]
+    fn test_omit_null_values_passes_by_a_column_that_has_a_default() {
+        let path = write_csv_fixture("empty_output_default.csv", "title,qty,notes\nA,,\n");
+        let mut opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "qty", "format": "integer", "default": 0}),
+        ]);
+        opts.rows.omit_null_values = true;
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        assert_eq!(rows[0].get("qty"), Some(&json!(0)));
+        assert!(rows[0].get("notes").is_none());
+    }
+
+    #[test]
+    fn test_omit_null_leaves_out_null_but_not_an_empty_string() {
+        let path = write_csv_fixture("empty_output_omit_null.csv", "title,code,status\nA,,maybe\n");
+        let opts = OptionSet::new(&path).override_columns(&[
+            json!({"source_key": "code", "format": "text", "empty_output": "omit_null"}),
+            json!({"source_key": "status", "format": "truthy", "empty_output": "omit_null"}),
+        ]);
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        assert_eq!(rows[0].get("code"), Some(&json!("")));
+        assert!(rows[0].get("status").is_none());
+    }
+
+    #[test]
+    fn test_an_empty_cell_in_a_text_column_of_a_workbook_is_an_empty_string() {
+        use rust_xlsxwriter::Workbook;
+
+        let path = std::env::temp_dir().join("spreadsheet_to_json_text_empty.xlsx");
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        for (col, head) in ["title", "code", "notes"].iter().enumerate() {
+            sheet.write_string(0, col as u16, *head).unwrap();
+        }
+        sheet.write_string(1, 0, "A").unwrap();
+        sheet.write_string(2, 0, "B").unwrap();
+        sheet.write_string(2, 1, "x2").unwrap();
+        sheet.write_string(2, 2, "kept").unwrap();
+        workbook.save(&path).unwrap();
+
+        let opts = OptionSet::new(path.to_str().unwrap()).override_columns(&[
+            json!({"source_key": "code", "format": "text"}),
+        ]);
+        let rows = process_spreadsheet_direct(&opts).unwrap().to_vec();
+        // cast to text: always a string. Left on automatic: null, as before
+        assert_eq!(rows[0].get("code"), Some(&json!("")));
+        assert_eq!(rows[0].get("notes"), Some(&json!(null)));
     }
 
     #[test]

@@ -337,12 +337,41 @@ impl DataSet {
 /// that path instead, via `insert_key_segment` -- see `key_segment.rs`. `columns` is
 /// optional so existing callers that only ever built flat rows (no nested mapping in
 /// play) don't need to thread a `&[Column]` through just to get today's behavior.
+/// A column is left out of the row where its `empty_output` says so; one on
+/// `EmptyOutput::Auto` is always written here, the row-wide option being a separate pass.
 pub fn to_index_map(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>) -> IndexMap<String, Value> {
+    build_index_map(row, headers, columns, Some(false))
+}
+
+/// `to_index_map` with every column's key present, whatever its `empty_output` says: the
+/// row as filter rules need to see it, since a rule may test the very cell that is then
+/// left out.
+pub(crate) fn to_full_index_map(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>) -> IndexMap<String, Value> {
+    build_index_map(row, headers, columns, None)
+}
+
+/// `to_index_map` with the row-wide option applied column by column as the row is built,
+/// which is how a column on `EmptyOutput::Keep` escapes it.
+pub(crate) fn to_index_map_omitting(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>) -> IndexMap<String, Value> {
+    build_index_map(row, headers, columns, Some(true))
+}
+
+/// `omit`: `None` writes every column; `Some(rowwide)` lets each column leave itself out,
+/// those on `Auto` doing so for a blank value only where `rowwide` is set.
+fn build_index_map(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>, omit: Option<bool>) -> IndexMap<String, Value> {
     let mut hm: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     for (sub_index, hk) in headers.iter().enumerate() {
         if let Some(cell) = row.get(sub_index) {
-            let segment = columns.and_then(|cols| cols.get(sub_index)).and_then(|c| c.key.as_ref());
-            match segment {
+            let column = columns.and_then(|cols| cols.get(sub_index));
+            // left out before it is placed, so a nested object or list that would have
+            // held only this value is never started
+            if let Some(rowwide) = omit {
+                let blank = cell.is_null() || cell.as_str().is_some_and(str::is_empty);
+                if column.map_or(rowwide && blank, |c| c.leaves_out(cell, rowwide)) {
+                    continue;
+                }
+            }
+            match column.and_then(|c| c.key.as_ref()) {
                 Some(key_segment) => insert_key_segment(&mut hm, key_segment, cell.to_owned()),
                 None => {
                     hm.insert(hk.to_owned(), cell.to_owned());
@@ -353,24 +382,35 @@ pub fn to_index_map(row: &[serde_json::Value], headers: &[String], columns: Opti
     hm.into_iter().collect()
 }
 
-/// Drops every key whose value is JSON `null` from `row`, recursively through nested
-/// objects (built via `KeySegment::Object`/`Array`/`InnerObject`) and into array items
-/// too -- but never removes an array *element* itself, even a bare `null` one; "omit
-/// null cells" is a per-key/per-field concept, not a positional one (an array's own
-/// null-dropping, where that's wanted, is `KeySegment::PlainArray`'s job at insertion
-/// time, not this row-wide pass). Only ever targets genuine `Value::Null` -- an empty
-/// string is a different, deliberate value and is left alone.
+/// Drops every key whose cell was empty from `row`: a value of JSON `null`, or an empty
+/// string, which is what an empty text cell reads as (CSV has no other way to say it).
+/// Recursive through nested objects (built via `KeySegment::Object`/`Array`/
+/// `InnerObject`) and into array items too -- but never removes an array *element*
+/// itself, even a bare `null` or `""` one; "omit empty cells" is a per-key/per-field
+/// concept, not a positional one (an array's own blank-dropping, where that's wanted, is
+/// `KeySegment::PlainArray`'s job at insertion time, not this row-wide pass). A string
+/// of spaces is a value and is kept. For one column at a time, and by the column's own
+/// type, see `Column::empty_output`.
 pub fn omit_null_values(row: &mut IndexMap<String, Value>) {
-    row.retain(|_, v| !v.is_null());
+    row.retain(|_, v| !is_empty_cell(v));
     for v in row.values_mut() {
         strip_nested_nulls(v);
+    }
+}
+
+/// What an empty cell reads as: null, or text with nothing in it.
+fn is_empty_cell(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        _ => false,
     }
 }
 
 fn strip_nested_nulls(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            map.retain(|_, v| !v.is_null());
+            map.retain(|_, v| !is_empty_cell(v));
             for v in map.values_mut() {
                 strip_nested_nulls(v);
             }
@@ -468,24 +508,30 @@ mod tests {
   }
 
   #[test]
-  fn test_omit_null_values_drops_top_level_and_nested_nulls_but_not_empty_strings() {
+  fn test_omit_null_values_drops_top_level_and_nested_nulls_and_empty_strings() {
     let mut row: IndexMap<String, Value> = serde_json::from_value(serde_json::json!({
       "title": "Title 1",
       "notes": "",
+      "spaces": " ",
+      "zero": 0,
+      "off": false,
       "download_2": null,
-      "measurements": {"weight": 60, "height": null},
-      "tags": ["a", null, "b"]
+      "measurements": {"weight": 60, "height": null, "unit": ""},
+      "tags": ["a", null, "", "b"]
     })).unwrap();
     omit_null_values(&mut row);
     assert_eq!(
       serde_json::to_value(&row).unwrap(),
       serde_json::json!({
         "title": "Title 1",
-        "notes": "",
+        // only null and "" are empty: spaces, zero and false are values
+        "spaces": " ",
+        "zero": 0,
+        "off": false,
         "measurements": {"weight": 60},
         // array *elements* are never dropped, only object keys -- see the function's
         // own doc comment for why (positional vs per-key are different concepts)
-        "tags": ["a", null, "b"]
+        "tags": ["a", null, "", "b"]
       })
     );
   }
