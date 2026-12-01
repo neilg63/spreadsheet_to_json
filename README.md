@@ -4,105 +4,149 @@
 
 # spreadsheet-to-json
 
-## Convert Spreadsheets and CSV files to jSON
+Converts spreadsheets and CSV files to JSON or JSON Lines, directly or asynchronously.
 
-#### Battle-tested with spreadsheets under 10MB; recent releases handle much larger files. See [version history below](#version-history).
+It builds on [calamine](https://crates.io/crates/calamine) and [csv](https://crates.io/crates/csv) to read files, [tokio](https://crates.io/crates/tokio) for asynchronous work, and [serde_json](https://crates.io/crates/serde_json) for output.
 
-This library crate provides the core functions to convert common spreadsheet and CSV files into JSON or JSONL (JSON Lines) either directly or asynchronously.
+Supported formats:
 
-It relies on the [Calamine](https://crates.io/crates/calamine) and [CSV](https://crates.io/crates/csv) library crates to process files, the [tokio](https://crates.io/crates/tokio) crate for asynchronous operations and naturally [serde](https://crates.io/crates/serde) and [serde_json](https://crates.io/crates/serde_json) serialization libraries.
-
-It supports the following formats:
-
-- Excel 2007+ Workbook (*.xlsx*)
-- Excel 2007+ Macro-Enabled Workbook (*.xlsm*) -- read as plain data; macros are ignored
-- Excel 2007+ Binary (*.xlsb*)
-- Excel 97-2004 Legacy (*.xls*)
-- OpenDocument Spreadsheets (*.ods*) compatible with LibreOffice
-- CSV: comma separated values (*.csv*)
-- TSV: tab-separated values (*.tsv*)
+- Excel 2007+ workbooks (*.xlsx*) and macro-enabled workbooks (*.xlsm*, read as plain data)
+- Excel 2007+ binary (*.xlsb*)
+- Excel 97-2004 (*.xls*)
+- OpenDocument spreadsheets (*.ods*)
+- Comma- and tab-separated values (*.csv*, *.tsv*)
 
 ## Features
-- Blazingly fast: It can import 10,000 rows in less than 0.4 seconds.
-- Can export to standard JSON or to JSON lines when writing large files
-- Formula cells are read as calculated values
-- Can identify and convert both Excel's 1900 datetime format and standard ISO format as used in OpenDocument Spreadsheet
-- Can identify numeric fields formatted as text and convert them to integers or floats.
-- Can identify truthy text or number cells and convert them to booleans
-- Can save large files asynchronously
-- Can reshape output beyond flat key/value pairs -- nested objects, dynamic-keyed groups, or arrays of objects -- via `KeySegment` (see [Nested output](#nested-output) below), buildable either in Rust or from a plain JSON payload for non-Rust client crates
-- Can drop the keys of empty cells (null or empty text) from output recursively via `RowOptionSet::omit_null_values`, instead of emitting `"key": null` or `"key": ""`
-- Can settle what one column does where it is empty -- left out, or kept against the row-wide option -- via a column's `empty_output`
 
-## Core Options
+- Fast: 10,000 rows in under 0.4 seconds
+- Output as one JSON document or as JSON Lines, with large files saved row by row through a callback
+- Formula cells are read as their calculated values
+- Excel serial datetimes and ISO datetimes are both written as ISO 8601
+- Numbers, booleans, dates and times typed as text can be cast per column
+- A header row can be given, detected, or spread over several rows
+- Columns can be renamed, left out, nested, grouped into arrays, joined together or split into parts
+- Rows can be filtered by column values
+- Empty cells can be left out of the output, row-wide or one column at a time
 
-Options can be set by instantiating `OptionSet::new("path/to/spreadsheet.xlsx")` with chained setter methods:
+## Core functions
 
-- `.max_row_count(max: u32)`: overrides the default max row count of 10,000. Use this is direct mode or to return only the first *n* rows.
-- `.header_row(index: u8)` overrides the default header row index of 0, useful for spreadsheets with a title and notes on top
-- `.omit_header()` omit the header altogether and assign default *A1-style* keys or column numbers.
-- `.sheet_index(index: u32)` zero-based sheer index. Any value over zero will override the specified sheet name.
-- `.sheet_name(name: &str)` case-insensitive sheet name. It will match the first sheet with name after stripping spaces and punctuation.
-- `.read_mode_async()` Defer processing of rows with a callback in the second argument in render_spreadsheet_async() 
-- `.json_lines()` Output will be rendered one json object per row.
-- `field_name_mode(system: &str, override_header: bool)`: use either A1 (`a`, `b`, ... `z`, `aa`, `ab`, ...) or C-prefixed zero-padded numbers (`c01`, `c02`, ...) for the default column key notation where headers are either unavailable or suppressed via the `override_header` flag. The padding width scales with the sheet's column count, so keys keep sorting correctly regardless of width. *(Exact width thresholds: see `0.1.3`.)*
-- `override_headers(keys: &[&str])` Override matched or automatic column keys. More advanced column options will be detailed soon.
-- `override_columns(cols: &[Value])` Lets you override column settings, represented here as an array of `serde_json::Value` key/value objects, where :
-  - `key`: overrides the header key,
-  - `format`: string | integer | float | d0 ... d8 | datetime | date | boolean | truthy | truthy:true_key,false_key 
-     - `integer` cuts the decimal part off: 1.999 becomes 1 and -1.999 becomes -1.
-     - `d0` rounds to the nearest whole number and gives an integer: 1.5 becomes 2, 1.499 becomes 1, -1.5 becomes -2.
-     - `d1` to `d8` will round floats to the specified max. number of decimal places.
-     - `boolean` will cast integer, floats >= 1 as true as well as the strings '1' and 'true', with < 1 and the strings `0` and `false` being false. If unmatched or empty the field value will be null.
-     - `truthy` will cast common English-like abbreviations such as Y, Yes as true and N or No false
-     - `truthy:true_key,false_key` lets you cast custom strings to true or false. If unmatched the field value will be null.
-  - `default`: overrides the default value for empty cells.
+- `process_spreadsheet_direct(opts: &OptionSet)`: reads the file and returns the rows; for synchronous code.
+- `process_spreadsheet_immediate(opts: &OptionSet)`: the same, awaited inside an async function.
+- `process_spreadsheet_async(opts: &OptionSet, save_func: SaveRowFn, out_ref: Option<&str>)`: hands each row to a callback instead of collecting them.
 
-*(Why C-style keys are `c`-prefixed rather than bare zero-padded numbers: see `0.1.3` in [Version History](#version-history).)*
+All three return `Result<ResultSet, GenericError>`; the error type is `spreadsheet_to_json::error::GenericError`.
+
+## Options
+
+Build an `OptionSet` with `OptionSet::new("path/to/spreadsheet.xlsx")` and chain setters:
+
+| Setter | Effect |
+|---|---|
+| `.sheet_index(index: u32)` | Zero-based sheet index |
+| `.sheet_name(name: &str)` | Sheet name, matched without regard to case, spaces or punctuation |
+| `.sheet_indices(&[u32])`, `.sheet_names(&[String])` | Several sheets, for preview mode |
+| `.header_row(row: usize)` | Zero-based header row, where a title or notes come first |
+| `.data_row_index(row: usize)` | First data row, where rows between the header and the data are to be skipped |
+| `.header_row_span(span: usize)` | Number of rows that make up the header; their labels are joined with `_` |
+| `.detect_header()` | Guess the header and first data row where neither is given |
+| `.omit_header()` | No header row: columns are named `a`, `b`, ... or `c01`, `c02`, ... |
+| `.field_name_mode(system: &str, override_header: bool)` | `"a1"` or `"c01"` naming for columns without a header, or for all columns when `override_header` is true |
+| `.max_row_count(max: u32)` | Rows scanned (10,000 by default) |
+| `.limit_row_count(limit: u32)` | Stop once this many rows have been returned; with a filter, this counts matching rows |
+| `.json_lines()` | One JSON object per line |
+| `.read_mode_async()` | Rows go to the callback of `process_spreadsheet_async` |
+| `.read_mode_preview()` | The first rows of every sheet |
+| `.override_headers(keys: &[&str])` | New keys for the columns, in order |
+| `.override_columns(cols: &[Value])` | Column settings as JSON objects, described below |
+
+Row-wide settings sit on `opts.rows` (a `RowOptionSet`): `decimal_comma`, `datetime_mode`, `omit_null_values`, `filter_rules` and `excluded_paths`.
+
+## Columns
+
+A column is a `Column` built in Rust or a JSON object passed to `override_columns`:
+
+| JSON key | Meaning |
+|---|---|
+| `source_key` | The column's own header key. Without it, settings apply by position |
+| `key` | The output key: a string, a dotted path through `KeySegment::from_dot_path`, or a [nested key](#nested-output) |
+| `format` | How cells are read; see below |
+| `default` | The value for an empty cell |
+| `datetime_mode` | `date`, `time` or `hm` for genuine datetime cells of an `auto` column |
+| `decimal_comma` | Read a comma as the decimal mark and dots as thousands separators: `1.234,5` is 1234.5 |
+| `empty_output` | Whether the key is written where the cell is empty; see [Empty cells](#empty-cells) |
+| `combine` | Other columns to join to this one; see [Joining columns](#joining-columns) |
+| `mismatch` | Strict reading of numbers and booleans; see [Cells of the wrong type](#cells-of-the-wrong-type) |
+
+```rust
+use spreadsheet_to_json::*;
+use spreadsheet_to_json::serde_json::json;
+
+let opts = OptionSet::new("path/to/prices.ods")
+    .sheet_index(1)
+    .override_columns(&[
+        json!({ "source_key": "unit_price", "key": "price", "format": "d2" }),
+        json!({ "source_key": "in_stock", "format": "truthy", "default": false }),
+    ]);
+```
+
+### Formats
+
+| Format | Reads the cell as |
+|---|---|
+| `auto` | Its own type (the default) |
+| `text` | Text; an empty cell is `""`, never `null` |
+| `integer` | A whole number, the decimal part cut off: 1.999 is 1 |
+| `d0` ... `d8` | A number rounded to that many decimal places; `d0` gives an integer, 1.5 becoming 2 |
+| `float` | A number as it is |
+| `boolean` | `true` for numbers of 1 or more, `1` and `true`; `false` for smaller numbers, `0` and `false`; otherwise `null` |
+| `truthy` | The same, plus common words such as `Y`, `Yes`, `N` and `No` |
+| `truthy:oui,non` | Your own words for true and false |
+| `date` | `2026-07-19` |
+| `datetime` | `2026-07-19T17:45:00.000Z` |
+| `ds` | `2026-07-19T17:45:00` |
+| `time` | `17:45:00` |
+| `hm` | `17:45` |
+| `float[](;)` | A list: the cell is split on the separator (a comma if none is given) and each piece read as the format before the brackets |
+| `int{width height}(x)` | An object with those names; see [Splitting a cell](#splitting-a-cell) |
+
+Numeric formats take the first number in a text cell (`£1,250.00` is 1250) and read scientific notation (`1.5e3`). In an `auto` column `1E5` stays text, since product codes look the same.
+
+### Dates and times in text
+
+The date and time formats apply to native datetime cells and to text alike. In text:
+
+- Dates may be in any order with `-`, `/` or `.` between the parts: `19/07/2026`, `2026-7-19`.
+- The time after a date, or on its own, is read as it is typed: `17:45`, `9:5`, `5:45 PM`, `3pm`, `12.30 a.m.`, `11.47`, `0930`.
+- AM or PM after a twenty-four-hour time it agrees with (`14:00pm`) is passed over; one that contradicts it (`14:00am`) is not a time.
+- A numeric cell of a workbook in a `time` or `hm` column is read with its decimals as minutes: `12.3` is `12:30`. This undoes what a spreadsheet does to a time typed with a dot.
+- `time` and `hm` also pass durations beyond 23 hours (`27:45:00`).
+- A cell that cannot be read gives the column's `default`, or `null`.
+
+An Excel cell formatted as a time only is written as a bare time, not as a datetime in 1899.
 
 ## Nested output <a id="nested-output"></a>
 
-`Column.key: Option<KeySegment>` is where a matched column's cell value actually lands in
-the output row. A plain rename (`Column::from_source_key_with_format`, or `override_columns`'
-`"key": "new_name"`) produces `KeySegment::Simple` -- the flat, one-column-to-one-field case
-this crate has always supported. The rest of the `KeySegment` tree lets a single column
-(or several columns sharing a container) land somewhere more structured instead:
+A column's `key` is a `KeySegment`, which says where its value lands in the row:
 
-- `Excluded` -- drop the column from output entirely.
-- `Simple(key)` -- flat leaf, insert directly under `key` (a plain rename produces this).
-- `Object(key, next)` -- nest under `key`, continuing via `next`. Columns sharing a `key`
-  merge into one nested object rather than each creating their own.
-- `Array(container, identifier, key_field, next)` -- find or create an item in the
-  `container` array whose `key_field` equals `identifier`, then continue via `next`
-  *inside* that item.
-- `InnerObject(identifier, field, next)` -- add a literal-valued field to the *current*
-  item (no new nesting level), then continue via `next` in the same item -- flattens
-  multiple discriminators onto one array item instead of nesting each one.
-- `PlainArray(container)` -- push the column's own value directly into `container` as a
-  bare scalar, no wrapping object. Blank cells are dropped rather than kept as positional
-  gaps; an all-blank row still yields `[]`, never an absent key.
+- `Simple(key)`: a field of the row. A plain string key gives this.
+- `Excluded`: the column is left out.
+- `Object(key, next)`: inside the object `key`. Columns sharing `key` share the object.
+- `Array(container, identifier, key_field, next)`: inside the item of the `container` array whose `key_field` equals `identifier`, created if it is not there.
+- `InnerObject(identifier, field, next)`: adds `field: identifier` to the current array item and carries on in it.
+- `PlainArray(container)`: pushed onto the `container` array as a bare value. Empty cells are left out; a row with none gives `[]`.
 
-*(Implementation notes -- `Arc` vs `Box`, cross-column item matching, JSON round-tripping: see `0.4.0` in [Version History](#version-history).)*
+`KeySegment::from_dot_path("geo.lat")` builds the `Object` chain for a dotted path, so `geo.lat` and `geo.lng` land in one `geo` object.
 
-### Building a `KeySegment` from JSON
+In JSON a string is a `Simple` key and anything else is an object with a `type`:
 
-`KeySegment::from_json`/`Identifier::from_json` are how any client crate -- a frontend UI
-assembling a JSON payload, a web API, or anything else that would rather not write Rust or
-touch `calamine`/`csv` directly -- reaches the full tree. A plain JSON string is shorthand
-for `Simple` (matching `Column`'s own existing plain-string convention); anything else
-needs a tagged object with a `"type"` field:
-
-| `"type"` | other fields |
+| `"type"` | Other fields |
 | --- | --- |
-| `"excluded"` | -- |
-| `"simple"` | `"key"` (string) |
-| `"object"` | `"key"` (string), `"next"` (nested `KeySegment`) |
-| `"array"` | `"container"` (string), `"identifier"` (string or number), `"key_field"` (string), `"next"` (nested `KeySegment`) |
-| `"inner_object"` | `"identifier"` (string or number), `"field"` (string), `"next"` (nested `KeySegment`) |
-| `"plain_array"` | `"container"` (string) |
-
-`Column::from_json` calls this automatically for a `"key"` field that isn't a plain
-string, so `override_columns` already supports the full tree, not just flat renames.
+| `"excluded"` | |
+| `"simple"` | `"key"` |
+| `"object"` | `"key"`, `"next"` |
+| `"array"` | `"container"`, `"identifier"` (string or number), `"key_field"`, `"next"` |
+| `"inner_object"` | `"identifier"` (string or number), `"field"`, `"next"` |
+| `"plain_array"` | `"container"` |
 
 ```json
 {
@@ -117,52 +161,34 @@ string, so `override_columns` already supports the full tree, not just flat rena
 }
 ```
 
-See [`examples/key_segment_nesting.rs`](examples/key_segment_nesting.rs) for five runnable
-demos (`Object`, `PlainArray`, `Array` + `InnerObject`, `Excluded`, and the JSON form above),
-each building a small CSV in memory and running it through `process_spreadsheet_direct`:
+[`examples/key_segment_nesting.rs`](examples/key_segment_nesting.rs) has five runnable demos:
 
 ```sh
 cargo run --example key_segment_nesting
 ```
 
-### Dropping empty values
+`RowOptionSet::excluded_paths` removes paths from the finished row, e.g. `["size", "depth"]`; `"$"` stands for every item of an array.
 
-`RowOptionSet::omit_null_values: bool` recursively strips any key whose cell was empty
-from output -- through nested objects and arrays alike -- rather than emitting
-`"key": null` or `"key": ""`. Empty means JSON `null` or an empty string, which is what
-an empty text cell reads as; a string of spaces, `0` and `false` are values and stay.
-Array elements are never removed. *(Empty strings were left in place before `0.5.3`.)*
+## Empty cells <a id="empty-cells"></a>
 
-A column cast to `text` always gives a string: an empty cell there is `""`, in a
-workbook as in CSV, never `null`.
+`RowOptionSet::omit_null_values` leaves out every key whose cell was empty, through nested objects too, instead of writing `"key": null` or `"key": ""`. A string of spaces, `0` and `false` are values and stay. Array items are never removed.
 
-### One column at a time: `empty_output`
-
-A column's `empty_output` (`"empty_output": "skip"` in `override_columns`, or
-`Column::set_empty_output(EmptyOutput::Skip)`) settles whether its key is written in a
-row where its cell is empty, whatever `omit_null_values` says:
+A column's `empty_output` settles the matter for that column, whatever the row-wide option says:
 
 | Value | The key is left out |
 |---|---|
 | `auto` (the default) | where `omit_null_values` is set and the value is `null` or `""`, unless the column has a `default` |
 | `skip` | where the cell holds no value of the column's type |
 | `omit_null` | only where the value is `null` after conversion; `""` stays |
-| `keep` | never, even with `omit_null_values` set |
+| `keep` | never |
 
-For `skip`, what counts as no value follows the `format`:
+For `skip`, a number column has no value where the cell is not a number (blank or `n/a` alike), a boolean column where it is neither true nor false, and any other column where it is `null` or `""`.
 
-- `integer`, `float`, `d0` ... `d8`: anything that is not a number, so a blank cell and `n/a` alike.
-- `boolean`, `truthy`: anything that is not true or false.
-- everything else, text and dates included: `null` or an empty string. A string of spaces is a value.
+Filter rules run before any key is left out and still see it.
 
-A `default` is the column's own answer to an empty cell: `omit_null_values` never
-applies to a column that has one. Filter rules run before any column is left out and still see it.
+## Joining columns <a id="joining-columns"></a>
 
-### Joining columns: `combine`
-
-A column can take the cells of other columns and write one value under its own key.
-The other columns are named by their header keys and are left out of the row unless
-`keep_sources` is set.
+A column can take the cells of other columns and write one value under its own key. The other columns are named by their header keys and are left out of the row unless `keep_sources` is set.
 
 ```rust
 // a date column and a time column as one datetime: "2026-07-19T14:30:00.000Z"
@@ -177,210 +203,153 @@ Column::from_source_key_with_format("first", Some("name"), Format::Text, None, D
 As JSON: `"combine": {"with": "start", "mode": "datetime"}` or
 `"combine": {"with": ["middle", "last"], "separator": " ", "skip_empty": true, "keep_sources": false}`.
 
-- `datetime`: either column may hold the date. A date with no time is midnight; a time
-  with no date is `null`. `Format::DateTimeSimple` on the column drops the milliseconds and `Z`.
-  The time is read as it is typed: `17:45`, `9:5`, `5:45 PM`, `3pm`, `12.30 a.m.`, `11.47`
-  or `0930`. A cell that is not a time of day (`27:45`, `11.77`, `noon`) leaves the date at midnight.
-- `text`: an empty `separator` joins the cells directly. With `skip_empty: false` every
-  cell takes its place, so `020`, `7946` and an empty cell joined on `-` give `020-7946-`.
+- `datetime`: either column may hold the date, and the time is read as it is typed (`5:45 PM`, `3pm`, `11.47`, `0930`). A date with no time, or with a cell that is not a time of day (`27:45`, `noon`), is midnight; a time with no date is `null`. `Format::DateTimeSimple` on the column drops the milliseconds and `Z`.
+- `text`: an empty `separator` joins the cells directly. With `skip_empty: false` every cell takes its place, so `020`, `7946` and an empty cell joined on `-` give `020-7946-`.
 
-### Splitting a cell into named parts
+## Splitting a cell <a id="splitting-a-cell"></a>
 
-Where `text[](,)` splits a cell into a list, names in braces make it an object:
-`int{width height}(x)` turns `1024x800` into `{"width": 1024, "height": 800}`. The
-names are separated by spaces, commas or semicolons, and the separator in parentheses
-is a comma when left out. The cell is split into at most as many pieces as there are
-names, so the last name takes the rest (`text{first last}( )` gives `Ada King Lovelace`
-a `last` of `King Lovelace`); a name with no piece is `null`. With no format before the
-brace, a piece that is a number is a number and anything else is text.
+Where `text[](,)` splits a cell into a list, names in braces make it an object: `int{width height}(x)` turns `1024x800` into `{"width": 1024, "height": 800}`.
 
-### Cells that are not of the column's type: `mismatch`
+- The names are separated by spaces, commas or semicolons.
+- The cell is split into at most as many pieces as there are names, so the last name takes the rest: `text{first last}( )` gives `Ada King Lovelace` a `last` of `King Lovelace`.
+- A name with no piece is `null`.
+- With no format before the brace, a piece that is a number is a number and anything else is text.
 
-A column cast to a number normally takes the first number it finds in a text cell, so
-`200-400` reads as `200`. With `mismatch` set the column is read strictly: a text cell
-has to be a number (or, in a boolean column, a boolean) from end to end. One that is
-not leaves the column's own field as its `default`, or `null`, and its text can go to
-other fields:
+## Cells of the wrong type <a id="cells-of-the-wrong-type"></a>
+
+A number column normally takes the first number it finds in a text cell, so `200-400` reads as `200`. With `mismatch` set the column is read strictly: a text cell has to be a number (or, in a boolean column, a boolean) from end to end. One that is not leaves the column's own field as its `default`, or `null`, and its text can go to other fields:
 
 ```rust
 Column::from_source_key_with_format("population", Some("pop"), Format::Integer, None, DateTimeMode::Full, false)
     .set_mismatch(Mismatch::notes("pop_notes").with_range("pop_range"));
 ```
 
-| cell | row |
+| Cell | Row |
 |---|---|
 | `2400` | `{"pop": 2400}` |
 | `1,250` | `{"pop": 1250}` |
 | `unknown` | `{"pop": null, "pop_notes": "unknown"}` |
 | `200-400`, `200 to 400` | `{"pop": null, "pop_range": [200, 400]}` |
 
-As JSON: `"mismatch": {"notes": "pop_notes", "range": "pop_range"}`, or `"mismatch": true`
-for strict reading alone. The two fields are only written in rows that need them, and
-are not in the header list.
+As JSON: `"mismatch": {"notes": "pop_notes", "range": "pop_range"}`, or `"mismatch": true` for strict reading alone. The two fields are only written in rows that need them, and are not in the header list.
 
-To leave out rows that have no valid value, read the column strictly and add a
-`FilterMatch::NotEmpty` rule on its field: `unknown`, `200-400` and an empty cell are
-then all `null` there and the row is dropped.
+## Filtering rows
 
-#### To do
-More details of options to come.
+`RowOptionSet::filter_rules` holds a `FilterCondition`: a `Match` on one field, or `And`, `Or` and `Not` over other conditions. A `ColumnMatch` names the field (`ColumnMatch::at_path` for a nested one) and a `FilterMatch`:
 
-Simple example:
-```rust 
-  let opts = OptionsSet::new("path/to/spreadsheet.ods")
-      .sheet_index(3)
-      .read_mode_async()
-      .override_headers(&["name", "height", "width", "weight", "hue", "price"]);
+- text: `Exact`, `StartsWith`, `EndsWith`, `Contains`, each with a `MatchMode` (case-sensitive, case-insensitive, or letters and digits only)
+- order: `Gt`, `Gte`, `Lt`, `Lte`, `Between`, `NotBetween`
+- sets: `OneOf` for a single value, `AnyOneOf` for an array field
+- `NotEmpty`, and `Custom` for your own test
+
+```rust
+let mut opts = OptionSet::new("path/to/towns.csv").limit_row_count(50);
+opts.rows.set_rules(FilterCondition::And(vec![
+    FilterCondition::Match(ColumnMatch::new("country", FilterMatch::Exact(json!("fr"), MatchMode::Ci))),
+    FilterCondition::Match(ColumnMatch::new("pop", FilterMatch::Gte(json!(10000)))),
+]));
 ```
 
-## Core functions
-
-- `process_spreadsheet_direct(opts: &OptionSet)`: May be called in a synchronous context where you need to process results immediately.
-
-- `process_spreadsheet_async(opts: &OptionSet)`: Asynchronously processes files with a callback function to save each row.
+A row with no such field does not match. To drop rows without a valid number, read the column strictly with `mismatch` and add a `NotEmpty` rule on its field.
 
 ## Result set
 
-- `filename`: Matched filename,
-- `extension`: Matched extension
-- `sheet`: Matched worksheet name and index
-- `sheets`: List of available worksheet names
-- `keys`: Assigned column keys
-- `num_rows`: number of rows in the source file that have been successfully parsed
-- `data`: Vector of dynamic objects (IndexMap<String, Value>) that can be easily translated into JSON or other common formats.
-- `out_ref`: Optional output reference such as a generated file name, URL or database id.
+| Field | Holds |
+|---|---|
+| `filename`, `extension` | The file read |
+| `selected` | The sheet or sheets read |
+| `sheets` | Every sheet name in the workbook |
+| `keys` | The column keys |
+| `num_rows` | Rows read |
+| `data` | The rows, as `IndexMap<String, Value>` |
+| `header_row_index`, `body_start_index` | The header and first data rows actually used, given or detected |
+| `out_ref` | An optional reference to where rows were saved: a file name, URL or database id |
 
-If the file name and extension cannot be matched, because the file is unavailable or unsupported, the core functions will return a generic error.
+Methods:
 
-### Result Set methods
-
-- `to_json()`: Converts to the result set to `serde_json::Value` that may be printed directly or written to a file.
-- `to_output_lines(json_lines: bool)`: Returns a vector of plain-text results with each data row as JSON on a new line
-- `rows()`: Returns a vector of rendered JSON strings
-- `json_data()`: Returns all data as as `serde_json::Value::Array` ready for conversion or post-processing.
+- `to_json()`: the whole result as a `serde_json::Value`
+- `json_data()`: the rows alone, as a JSON array
+- `to_vec()`: the rows as `Vec<IndexMap<String, Value>>`
+- `rows()`: each row as a JSON string
+- `to_output_lines(json_lines: bool)`: plain-text lines for a terminal
 
 ## Examples
 
-The main implementation is my [Spreadsheet to JSON CLI](https://github.com/neilg63/spreadsheet_to_json_cli) crate (`spread-cli`), which builds a text DSL for the common `KeySegment` shapes above on top of this crate's `--keys`-style column overrides.
+The main implementation is the [spread-cli](https://github.com/neilg63/spreadsheet_to_json_cli) command line tool, which adds a short text syntax for most of the column options above.
 
-### Simple immediate jSON conversion
-
-This function processes the spreadsheet file immediately. 
+### Immediate conversion
 
 ```rust
 use spreadsheet_to_json::*;
+use spreadsheet_to_json::serde_json::json;
 
-fn main() -> Result<(), GenericError> {
-  let opts = OptionSet::new("path/to/spreadsheet.xlsx").sheet_index(1);
-  let result = process_spreadsheet_direct(&opts);
-  let json_value = match result {
-    Err(msg_code) => json!({ "error": true, "key": msg_code.to_string() }),
-    Ok(data_set) => data_set.to_json() // full result set
-  };
-  println!("{}", json_value);
-  Ok(())
+fn main() {
+    let opts = OptionSet::new("path/to/spreadsheet.xlsx").sheet_index(1);
+    let json_value = match process_spreadsheet_direct(&opts) {
+        Ok(result) => result.to_json(),
+        Err(error) => json!({ "error": true, "key": error.to_string() }),
+    };
+    println!("{}", json_value);
 }
 ```
 
-### Preview multiple worksheets
+### Preview every worksheet
 
-You may preview all worksheets and limit the number of sample rows from each sheet.
 ```rust
 use spreadsheet_to_json::*;
+use spreadsheet_to_json::error::GenericError;
 
 fn main() -> Result<(), GenericError> {
-  // set the read mode to PreviewMultiple and limit output to the first 10 data rows
-  let opts = OptionSet::new("path/to/spreadsheet-with-2-worksheets.xlsx")
-    .read_mode_preview()
-    .max_row_count(10)
-    .json_lines();
-
-  let result = process_spreadsheet_direct(&opts);
-  // output each line
-  for line in result.to_output_lines() {
-    println!("{}", line);
-  }
-  Ok(())
+    // the first 10 rows of each sheet
+    let opts = OptionSet::new("path/to/workbook.xlsx")
+        .read_mode_preview()
+        .max_row_count(10);
+    let result = process_spreadsheet_direct(&opts)?;
+    for line in result.to_output_lines(true) {
+        println!("{}", line);
+    }
+    Ok(())
 }
 ```
 
-### Asynchronous parsing and saving to a database
-
-This must be called in an async function with a callback to save rows in separate processes.
+### Saving rows as they are read
 
 ```rust
 use spreadsheet_to_json::*;
-use spreadsheet_to_json::tokio;
-use indexmap::IndexMap;
-use serde_json::Value;
+use spreadsheet_to_json::error::GenericError;
+use spreadsheet_to_json::indexmap::IndexMap;
+use spreadsheet_to_json::serde_json::Value;
 
 #[tokio::main]
 async fn main() -> Result<(), GenericError> {
-  let opts = OptionSet::new("path/to/spreadsheet.xlsx").read_mode_async();
+    let opts = OptionSet::new("path/to/spreadsheet.xlsx").read_mode_async();
 
-  let callback = move |row: IndexMap<String, Value>| -> Result<(), GenericError> {
-    save_data_row(row, &connection, dataset_id)
-  };
+    // called once for each row; save it to a database, a queue or a file here
+    let save_row = |row: IndexMap<String, Value>| -> Result<(), GenericError> {
+        println!("{}", Value::Object(row.into_iter().collect()));
+        Ok(())
+    };
 
-  let result = process_spreadsheet_async(&opts, Box::new(callback), None).await;
-  // A successful result set will have an output reference rather than the actual data
-  let result_set = match result {
-      Err(msg_code) => json!({ "error": true, "key": msg_code.to_string() }),
-      Ok(data_set) => data_set.to_json() 
-  };
-  println!("{}", result_set);
-  Ok(())
-}
-
-// Save function called in a closure for each row with a database connection and data_id from the outer scope
-fn save_data_row(row: IndexMap<String, Value>, connection: &PgConnection, data_id: u32) -> Result<(), GenericError> {
-    let mut row_struct = CustomTableStruct {
-    id: None,
-    data_id: data_id, // or whatever ID setting logic you have
-    field1: None,
-    field2: None,
-    // ... set other fields to None or default values
-  };
-  
-  for (key, value) in row {
-    match key.as_str() {
-        "field1" => {
-            if let Value::String(s) = value {
-                row_struct.field1 = Some(s.clone());
-            }
-        },
-        "field2" => {
-            if let Value::Number(n) = value {
-                if let Some(i) = n.as_i64() {
-                    row_struct.field2 = Some(i as i32);
-                }
-            }
-        },
-        // Add other field mappings here
-        _ => {} // Ignore unknown keys
-    }
-  }
-  diesel::insert_into("data_rows")
-  .values(&row_struct)
-  .execute(connection)
-  .map_err(|_| GenericError("database_error"))?;
-  Ok(())
+    // the result has no rows of its own, only the reference given here
+    let result = process_spreadsheet_async(&opts, Box::new(save_row), Some("import_42")).await?;
+    println!("{}", result.to_json());
+    Ok(())
 }
 ```
 
-## Version History <a id="version-history"></a>
-- **0.1.2** the core public functions with *Result* return types now use a GenericError error type
-- **0.1.3** Refined A1 and C01 column name styles and added result output as vectors of lines for interoperability with CLI utilities and debugging. C-style keys are prefixed with `c` rather than left as bare zero-padded numbers (`"001"`, `"002"`, ...) for two reasons: zero-padding alone only guarantees correct sort order as plain strings, and a bare numeric-looking key is easy to mistake for an array index (and some languages treat numeric-looking string keys specially). Positional access, when actually wanted, is a one-liner in most languages regardless of key naming -- e.g. `Object.values(row)` in JavaScript. The zero-padding width scales with the sheet's column count so keys keep sorting correctly at any width: `c01`..`c99` under 100 columns, `c001`..`c999` from 100 up to 1,000, `c0001`..`c9999` from 1,000 up to 10,000.
-- **0.1.4** Added support for the Excel Binary format (.xlsb)
-- **0.1.5** Added two new core functions `process_spreadsheet_direct()` for direct row processing in a synchronous context and `process_spreadsheet_async()`  in an asynchronous context with a callback. If you need to process a spreadsheet directly in an async function
-- **0.1.6** Deprecated public function beginning with render (render_spreadsheet_direct() has become. You should use `process_spreadsheet_immediate()` for immediate processing of spreadsheets in an async context). Ensured the header row does not appear as the first data row in spreadsheets.
-- **0.1.7** Added support for multiple worksheets in preview mode and refined output options
-- **0.1.10** Reviewed date-time parsing options for Excel and OpenDocument spreadsheets. Reorganised cell post-processors by detected data-type.
-- **0.2.0** Bumped `calamine` to 0.36.0. Switched `is-truthy`, `alphanumeric` and `simple-string-patterns` from local path dependencies to their published crates.io versions — `is-truthy` gained a `TruthyRuleSet` builder (`options()`/`true_options()`/`false_options()`, replacing the old `TruthyOption` vector plumbing). Fixed the CSV reader silently ignoring its own default row cap (`DEFAULT_MAX_ROWS`) when no explicit `.max_row_count()` was set — large uploads could load unbounded into memory. Fixed a panic in `Column::from_json` on a non-string `format` field. Assorted performance fixes: redundant `Column`/`Format` clones per cell, a fresh `Arc` allocated per CSV row instead of once per file, a double clone in `ResultSet::rows()`. Fixed a panic in `read_workbook_sheet_info` on an unreadable individual sheet.
-- **0.2.1** Bumped `is-truthy` to 0.1.2, fixing CSV cells like `"SKU001"` or a date starting `"01/..."` being silently coerced to the boolean `true`/`false` just because they contained an embedded `0` or `1`. Added `Column::source_key` (and `Column::from_source_key_with_format()`): a column override can now be matched by its natural, auto-detected key wherever that column actually is, instead of strictly by position — see `resolve_columns()`/`natural_column_keys()` in `headers.rs`. Overrides with no `source_key` still apply positionally, unchanged. Fixed `Format::Integer` on a CSV cell with a decimal value (e.g. `"58.2"`) silently producing `0` instead of the truncated integer.
-- **0.2.2** Fixed a per-column `Format::Date`/`Format::DateTime` override having no effect at all on real (non-string) datetime cells in xlsx/ods — only the row-wide `--date-only`-style default was ever consulted for `Data::DateTime`/`Data::DateTimeIso` cells, so casting a single datetime column to date-only silently did nothing; see `resolve_date_only()` in `reader.rs`. Fixed `is_not_header_row` misclassifying the header row as real data (leaking it into the output as a bogus extra row) whenever any column had a non-`Auto` `Format` — it used to compare the row's already-formatted values against the header text, and formatting the header row's own text (e.g. through a date or decimal parse) commonly turns it into `null` or something else that no longer matches; it now compares raw, un-coerced cell text instead. Both bugs affected the xlsx/ods path only, not CSV/TSV.
-- **0.2.3** Added `.xlsm` (macro-enabled Excel workbook) support. `.xlsm` uses the exact same OOXML container as `.xlsx` and `calamine` has always read both through its Xlsx reader, but this crate's own `Extension` enum only recognised the `.xlsx` extension before.
-- **0.3.0** Breaking: `Column.date_only: bool` is now `Column.datetime_mode: DateTimeMode`, and `RowOptionSet`'s separate `date_only`/`time_only` booleans are now a single `datetime_mode: DateTimeMode` field -- `RowOptionSet::new()` and `Column::from_source_key_with_format()`/`from_key_ref_with_format()` take `DateTimeMode` instead of the old `bool` in their signatures. Added a `DateTimeMode` enum (`Full`, `Simple`, `DateOnly`, `TimeOnly`, `HmOnly`) as the single, unified representation for datetime rendering, replacing `RowOptionSet`'s previous separate `date_only`/`time_only` booleans and the previously dead `Column.date_only: bool` field — that field was fully wired up for JSON/display output but never actually consulted by the rendering logic, so a per-column date-only override on a genuine (non-string) datetime cell silently did nothing; it's now `Column.datetime_mode`, correctly scoped to `Format::Auto` columns whose cells are already genuine datetimes (`Data::DateTime`/`Data::DateTimeIso`) — it never touches strings or numbers in the same column, unlike an explicit `Format` override, which forces date/time interpretation onto every cell type. Added `Format::Time` (`ti`/`time`), `Format::Hm` (`hm`), and `Format::DateTimeSimple` (`ds`/`simple`) alongside the existing `Format::Date`/`Format::DateTime`, giving explicit per-column control over precision: full ISO-8601 with milliseconds and a trailing `Z` (the default, for JS/JSON interop), the same without the milliseconds/`Z`, date-only, time-only with seconds, or hours:minutes only. Precedence is a column's own `Format` override, then its own `datetime_mode` (Auto columns only), then the row-wide `RowOptionSet.datetime_mode` default. Fixed genuinely time-only Excel cells — e.g. a cell formatted as plain `hh:mm`, which Excel actually stores as a full datetime serial with zero elapsed days, since it has no true time-only type — rendering with the meaningless placeholder date `1899-12-31` (the 1900 date system's epoch); a cell with no real date component is now auto-detected and rendered as a bare time whenever a full datetime wasn't explicitly requested. Fixed `csv_cell_to_json_value` having no `Format::Date`/`Format::DateTime` handling at all — a date-like CSV string starting with a number (e.g. `"2023-06-15"`) could be misread by the numeric-extraction path before ever reaching `fuzzy-datetime`; all five date/time formats now apply uniformly across native Excel/ODS datetime cells, ISO datetime strings, and CSV/TSV text cells. Bumped `fuzzy-datetime` to 0.1.3, adding sliding-pivot two-digit-year expansion (e.g. `21-06-23` resolves relative to the current date rather than a fixed 50/50 century split) for ambiguous CSV/plain-text date cells, and switching its license to MIT.
-- **0.3.1** `ResultSet::new()` takes two new required parameters, `header_row_index: Option<usize>` and `body_start_index: usize`, and `ResultSet` gains matching public fields. Fixed a gap where there was no way to learn which row indices a read actually used -- `OptionSet.header_row`/`.data_row_index` only ever reflect an *explicit* override and stay `None` whenever auto-detection resolved them instead, so a caller relying on those fields (e.g. `spread-cli`'s `--json` metadata) saw `null` even when a header and data start were successfully detected and used. `ResultSet.header_row_index`/`.body_start_index` now carry the actually-resolved 0-based indices regardless of whether they came from an explicit override or `detect_header_and_data_rows`. Scoped to the single-sheet read paths (`read_single_worksheet`/`read_csv_core`); `ResultSet::from_multiple()` (the `--preview`/multi-sheet path) still reports `None`/`0` for now, since a single pair of indices can't represent multiple sheets that may each resolve differently.
-- **0.3.2** `Format::Decimal(places)` (`d1`-`d8`) now rounds native numeric cells (xlsx/ods floats and CSV), matching the precision it already applied to string-typed cells. `Format::Date`/`Format::DateTime`/`Format::DateTimeSimple`/`Format::Time`/`Format::Hm` on text cells and CSV values now accept `/`-separated dates in any order, not just `-`-separated YMD (bumped `fuzzy-datetime` to 0.1.4 for related date-guessing fixes). `Format::Time`/`Format::Hm` are substantially more capable on text/CSV cells and native numeric cells: they now handle a bare time string with no date component (`"11:39"`), a decimal-disguised time (`12.3` meaning 12:30, for both float cells and strings), and a trailing AM/PM marker (`"2:30pm"` -> `14:30`; an hour outside 1-12 with an am/pm marker is treated as already-24-hour and the marker is dropped, e.g. `"14:00pm"` -> `14:00`). Hours are intentionally not capped at 24, since a time column is just as often a duration (elapsed hours) as a time-of-day.
-- **0.4.0** Added `KeySegment` (`Excluded`/`Simple`/`Object`/`Array`/`InnerObject`/`PlainArray`) as the general mechanism behind `Column.key`, letting a column's value land in a nested object, a dynamic-keyed group, or an array of objects, instead of only ever a flat key -- see [Nested output](#nested-output) above and `examples/key_segment_nesting.rs`. `KeySegment::from_json`/`Identifier::from_json` build the full tree from a plain JSON payload (a tagged object with a `"type"` field), so any client crate reaches every shape without writing Rust or touching `calamine`/`csv` directly; `Column::from_json` (and therefore `override_columns`) now uses this automatically whenever `"key"` isn't a plain string. `Identifier` renders back as whichever JSON type it actually is (a plain number stays a number, not `"2015"`), so a round-trip through JSON is lossless either way. Recursive `KeySegment` variants (`Object`/`Array`/`InnerObject`) wrap their continuation in `Arc` rather than `Box`, since `Column` (and its `key`) is cloned repeatedly during column resolution and an O(1) refcount bump matters there the same way it does for `Format::Array`'s `Arc<Format>`. Two columns land in the same `Array` item only when their whole chain of `Array`/`InnerObject` identifiers agrees, not just the one matching segment. Added `RowOptionSet::omit_null_values`, recursively dropping any key whose value is JSON `null` from output (through nested objects/arrays too); it only ever targets genuine `null` -- an empty string is a different, deliberate value and is left alone -- and never removes array elements positionally, since that's `PlainArray`'s own job. `PlainArray` drops blank cells (null, or CSV's native empty string) rather than keeping them as positional gaps, and stays `[]`, not absent, when every matched cell in a row is blank.
+## Version history <a id="version-history"></a>
+
+- **0.5.4** Columns can be joined (`combine`), split into named parts (`int{width height}(x)`) and read strictly (`mismatch`). `KeySegment::from_dot_path` for dotted output keys. Times typed with AM/PM, dots or no leading zeros are read through `fuzzy-datetime` 0.1.6, also after a date in the same cell. AM or PM that contradicts a twenty-four-hour time is no longer passed over. Fixed for CSV files: custom truthy words (`truthy:oui,non`) were left as text, as were numbers with both a thousands dot and a decimal comma (`1.234,5`).
+- **0.5.3** Per-column `empty_output`. `omit_null_values` also leaves out empty strings. Scientific notation in number columns.
+- **0.5.2** `calamine` 0.38. Indented OpenDocument files, as scripts write them, now open.
+- **0.5.1** Empty cells in date and time columns give the column's default.
+- **0.5.0** Row filtering (`FilterCondition`) and `limit_row_count`.
+- **0.4.0** Nested output through `KeySegment`, list formats (`float[](;)`) and `omit_null_values`.
+- **0.3.2** Dates in text in any order; bare times, AM/PM and dotted times in `time` and `hm` columns; `d1` to `d8` round native numbers too.
+- **0.3.1** `ResultSet` reports the header and first data rows actually used.
+- **0.3.0** Breaking: `DateTimeMode` replaces the `date_only` and `time_only` booleans. Added the `time`, `hm` and `ds` formats. Time-only Excel cells no longer carry the date 1899-12-31.
+- **0.2.3** *.xlsm* support.
+- **0.2.2** Per-column date formats apply to native datetime cells; the header row no longer leaks into the data when a column has a format.
+- **0.2.1** `source_key` matches a column by its header instead of its position.
+- **0.2.0** `calamine` 0.36; CSV files respect the default row cap.
+- **0.1.x** First releases: *.xlsb* support, preview of several worksheets, `process_spreadsheet_direct` and `process_spreadsheet_async`, A1 and C01 column names.

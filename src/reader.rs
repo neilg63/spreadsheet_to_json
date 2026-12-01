@@ -1139,6 +1139,11 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
         // a text column gives the cell as it is written: without this the sniffing
         // below made a number of "7946" and, finding no number in "020", a null
         Format::Text => return Value::String(cell.to_string()),
+        // the column's own words for true and false: the sniffing below knows only the
+        // standard ones, and left "oui" and "non" as text
+        Format::TruthyCustom(ref rules) => {
+            return process_truthy_value(cell, def_val, |v, _| v.is_truthy_custom(rules))
+        }
         Format::Date => return process_date_value(cell, def_val, guess_date_string),
         Format::DateTime => return process_date_value(cell, def_val, guess_datetime_string),
         Format::DateTimeSimple => {
@@ -1191,7 +1196,15 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
     let num_cell = if has_number {
         let euro_num_mode = uses_decimal_comma(trimmed_cell, euro_num_mode);
         if euro_num_mode {
-            trimmed_cell.replace(",", ".").replace(",", ".")
+            // dots are thousands separators where a decimal comma follows them or they
+            // part the digits in threes (1.234,5 and 1.234.567); a lone 3.5 is left alone
+            let whole = trimmed_cell.split(',').next().unwrap_or("");
+            let groups_of_three = whole.split('.').skip(1).all(|group| group.len() == 3);
+            if trimmed_cell.contains(',') || (whole.matches('.').count() > 1 && groups_of_three) {
+                trimmed_cell.replace('.', "").replace(',', ".")
+            } else {
+                trimmed_cell.to_string()
+            }
         } else {
             trimmed_cell.replace(",", "")
         }

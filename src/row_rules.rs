@@ -309,6 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn test_csv_reads_custom_truthy_words_and_dots_before_a_decimal_comma() {
+        let csv = "ok,price,count\noui,\"1.234,5\",1.234.567\nnon,\"3,5\",3.5\npeut-etre,\"2.000,00\",12\n";
+        let rows = rows_of(
+            "truthy_custom_and_decimal_comma.csv",
+            csv,
+            vec![
+                column("ok", None, Format::truthy_custom("oui", "non")),
+                column("price", None, Format::Float).set_decimal_comma(true),
+                column("count", None, Format::Float).set_decimal_comma(true),
+            ],
+        );
+        assert_eq!(json!(rows[0]), json!({"ok": true, "price": 1234.5, "count": 1234567}));
+        // a lone dot with no comma is still a decimal point
+        assert_eq!(json!(rows[1]), json!({"ok": false, "price": 3.5, "count": 3.5}));
+        // a word that is neither is null
+        assert_eq!(json!(rows[2]), json!({"ok": null, "price": 2000.0, "count": 12}));
+    }
+
+    #[test]
     fn test_a_time_joined_to_a_date_is_read_as_it_is_typed() {
         let csv = "event,day,start\n\
             a,19/07/2026,5:45 PM\n\
