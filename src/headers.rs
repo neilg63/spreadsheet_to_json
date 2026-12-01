@@ -68,7 +68,7 @@ pub fn build_header_keys(
         if let Some(col) = columns.get(h_index) {
             // only apply override if key is not empty
             if let Some(segment) = &col.key {
-                let k_str = segment.to_string();
+                let k_str = segment.to_path();
                 let h_key = if headers.contains(&k_str) {
                     to_padded_col_suffix(&k_str, h_index, num_cols)
                 } else {

@@ -1035,10 +1035,10 @@ impl Column {
 
     /// A flat, single-string fallback for contexts that only show one name per column
     /// (header/metadata listings) -- for a plain rename (`KeySegment::Simple`) this is
-    /// the whole story; for a nested `key`, see `KeySegment`'s own `Display` impl for what
-    /// this collapses to.
+    /// the whole story; for a nested `key` it is the dotted path through any `Object`
+    /// levels (`"geo.lat"`), see `KeySegment::to_path`.
     pub fn key_name(&self) -> String {
-        self.key.as_ref().map(|k| k.to_string()).unwrap_or_default()
+        self.key.as_ref().map(|k| k.to_path()).unwrap_or_default()
     }
 
     pub fn source_key_name(&self) -> String {

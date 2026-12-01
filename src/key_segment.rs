@@ -136,6 +136,49 @@ impl KeySegment {
             _ => None,
         }
     }
+
+    /// Parses a dot-separated output path such as `"geo.lat"` into a chain of `Object`
+    /// segments ending in a `Simple` key, i.e. `Object("geo", Simple("lat"))`, so that
+    /// sibling columns sharing a prefix (`geo.lat`, `geo.lng`) merge into one nested
+    /// object. A path with no dot yields a plain `Simple` key. Each segment is trimmed
+    /// and passed through `normalize` (e.g. `to_snake_case`, or the identity), so callers
+    /// decide whether nested names follow their own key-casing rules. Returns `None` for
+    /// an empty path or one with an empty segment (`"geo."`, `".lat"`, `"geo..lat"`).
+    pub fn from_dot_path_with<F: Fn(&str) -> String>(path: &str, normalize: F) -> Option<Self> {
+        let parts = path
+            .split('.')
+            .map(|p| normalize(p.trim()))
+            .collect::<Vec<String>>();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let (last, parents) = parts.split_last()?;
+        let mut segment = KeySegment::Simple(Arc::from(last.as_str()));
+        for parent in parents.iter().rev() {
+            segment = KeySegment::Object(Arc::from(parent.as_str()), Arc::new(segment));
+        }
+        Some(segment)
+    }
+
+    /// The dot-separated path through any leading `Object` levels, e.g. `"geo.lat"` for
+    /// `Object("geo", Simple("lat"))` -- the inverse of `from_dot_path`. Unlike `Display`
+    /// (outermost name only), this distinguishes sibling columns nested under the same
+    /// object, so it is what header/field listings use. Below the `Object` levels, any
+    /// other segment contributes its `Display` name.
+    pub fn to_path(&self) -> String {
+        match self {
+            KeySegment::Object(key, next) => {
+                let rest = next.to_path();
+                if rest.is_empty() { key.to_string() } else { format!("{}.{}", key, rest) }
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// `from_dot_path_with` keeping each trimmed segment as written.
+    pub fn from_dot_path(path: &str) -> Option<Self> {
+        Self::from_dot_path_with(path, |s| s.to_string())
+    }
 }
 
 impl std::fmt::Display for KeySegment {
@@ -268,6 +311,35 @@ mod tests {
         assert_eq!(Identifier::from_json(&serde_json::json!(2015)), Some(Identifier::Integer(2015)));
         assert_eq!(Identifier::from_json(&serde_json::json!(true)), None);
         assert_eq!(Identifier::from_json(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn test_from_dot_path_builds_nested_object_chain() {
+        match KeySegment::from_dot_path("geo.lat") {
+            Some(KeySegment::Object(k, next)) => {
+                assert_eq!(&*k, "geo");
+                assert!(matches!(&*next, KeySegment::Simple(leaf) if &**leaf == "lat"));
+            }
+            other => panic!("expected Object(geo, Simple(lat)), got {:?}", other),
+        }
+        assert_eq!(KeySegment::from_dot_path("a.b.c").unwrap().to_path(), "a.b.c");
+        assert!(matches!(KeySegment::from_dot_path("name"), Some(KeySegment::Simple(k)) if &*k == "name"));
+        assert!(matches!(KeySegment::from_dot_path(" a . b . c "), Some(KeySegment::Object(k, _)) if &*k == "a"));
+        for bad in ["", "geo.", ".lat", "geo..lat"] {
+            assert!(KeySegment::from_dot_path(bad).is_none(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_from_dot_path_siblings_merge_into_one_object() {
+        let mut row = Map::new();
+        insert_key_segment(&mut row, &KeySegment::Simple(Arc::from("name")), serde_json::json!("Littleton"));
+        insert_key_segment(&mut row, &KeySegment::from_dot_path("geo.lat").unwrap(), serde_json::json!(53.1));
+        insert_key_segment(&mut row, &KeySegment::from_dot_path("geo.lng").unwrap(), serde_json::json!(-1.9));
+        assert_eq!(
+            Value::Object(row),
+            serde_json::json!({"name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}})
+        );
     }
 
     #[test]
