@@ -25,7 +25,7 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 chrono = "^0.4.45"
 csv = "1.4"
 enclose-strings = { version = "0.3.0", features = ["extract"] }
-fuzzy-datetime = "0.1.5"
+fuzzy-datetime = "0.1.6"
 heck = "0.5"
 indexmap = { version = "^2.14", features = ["serde"] }
 serde = { version = "1.0", features = ["derive", "serde_derive"] }

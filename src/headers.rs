@@ -1,6 +1,6 @@
 use heck::ToSnakeCase;
 
-use crate::{Column, FieldNameMode};
+use crate::{Column, FieldNameMode, KeySegment};
 
 pub fn to_a1_col_key(index: usize) -> String {
     let mut result = String::new();
@@ -175,6 +175,28 @@ pub fn resolve_columns(columns: &[Column], natural_keys: &[String]) -> Vec<Colum
             if let Some(idx) = natural_keys.iter().position(|k| k.to_snake_case() == target) {
                 resolved[idx] = col.clone();
             }
+        }
+    }
+    // A combining column finds the columns it takes its other cells from; they are left
+    // out of the row as fields of their own unless it keeps them.
+    for at in 0..resolved.len() {
+        let Some(combine) = resolved[at].combine.clone() else { continue };
+        let indices: Vec<usize> = combine
+            .with
+            .iter()
+            .filter_map(|name| {
+                let target = name.to_snake_case();
+                natural_keys.iter().position(|k| k.to_snake_case() == target)
+            })
+            .filter(|found| *found != at)
+            .collect();
+        if !combine.keep_sources {
+            for found in &indices {
+                resolved[*found].key = Some(KeySegment::Excluded);
+            }
+        }
+        if let Some(own) = resolved[at].combine.as_mut() {
+            own.set_indices(indices);
         }
     }
     resolved

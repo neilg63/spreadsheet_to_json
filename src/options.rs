@@ -589,6 +589,14 @@ pub enum Format {
     /// reasoning already applied to the rest of this crate's recursive/repeatedly-cloned
     /// types (Format is cloned per column during resolution, same as Column's own fields).
     Array(Arc<Format>, Arc<str>),
+    /// Splits a delimited string cell like `Array`, but gives each piece a name, so the
+    /// cell becomes an object rather than a list -- `Format::Parts(Format::Integer,
+    /// ["width", "height"], "x")` turns `"1024x800"` into `{"width": 1024, "height":
+    /// 800}`. The cell is split into at most as many pieces as there are names, so the
+    /// last name takes whatever is left (`"Ada King Lovelace"` on a space with `first`
+    /// and `last` gives `last: "King Lovelace"`); a name with no piece is `null`. A cell
+    /// that is not text (a native number) is left as it is.
+    Parts(Arc<Format>, Arc<[Arc<str>]>, Arc<str>),
 }
 
 impl std::fmt::Display for Format {
@@ -621,6 +629,7 @@ impl std::fmt::Display for Format {
                 format!("truthy({},{})", true_str.join("|"), false_str.join("|"))
             }
             Self::Array(fmt, sep) => format!("array({},{})", fmt, sep),
+            Self::Parts(fmt, names, sep) => format!("{}{{{}}}({})", fmt, names.join(" "), sep),
         };
         write!(f, "{}", result)
     }
@@ -629,6 +638,28 @@ impl std::fmt::Display for Format {
 impl FromStr for Format {
     type Err = Error;
     fn from_str(key: &str) -> Result<Self, Self::Err> {
+        // "int{width height}(x)": named parts. The names sit in braces, separated by
+        // spaces, commas or semicolons; the separator follows in parentheses as it does
+        // for a list, and is a comma when left out.
+        if let Some((head, rest)) = key.split_once('{') {
+            if let Some((inner, tail)) = rest.split_once('}') {
+                let names: Vec<Arc<str>> = inner
+                    .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(Arc::from)
+                    .collect();
+                if !names.is_empty() {
+                    let raw = tail.extract_from_parentheses().unwrap_or(",".to_string());
+                    let separator = raw
+                        .extract_from_single_quotes()
+                        .or_else(|| raw.extract_from_double_quotes())
+                        .unwrap_or(raw);
+                    let element = Format::from_str(head)?;
+                    return Ok(Self::Parts(Arc::new(element), Arc::from(names), Arc::from(separator.as_str())));
+                }
+            }
+        }
         let is_array = str::contains(key, "[]");
         let base_key = if is_array {
             key.to_head("[")
@@ -851,6 +882,165 @@ pub struct Column {
     /// `EmptyOutput`. A `default` is applied first, so a column with one is never left
     /// out for a blank cell.
     pub empty_output: EmptyOutput,
+    /// Joins other columns' cells onto this one's -- see `Combine`. The joined value is
+    /// written under this column's key; the other columns are left out of the row unless
+    /// `Combine::keep_sources` is set.
+    pub combine: Option<Combine>,
+    /// Reads this column strictly, and says where a cell that is not of its type goes
+    /// -- see `Mismatch`.
+    pub mismatch: Option<Mismatch>,
+}
+
+/// How the cells of a `Combine` are joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CombineMode {
+    /// A date in one column and a time of day in another, as one datetime. Which of the
+    /// two holds the date is worked out from the cells. The result follows the column's
+    /// own `Format`/`datetime_mode` (`Format::DateTimeSimple` drops the milliseconds and
+    /// the `Z`). With no date there is no value; with a date and no time it is midnight.
+    DateTime,
+    /// The cells as text with `separator` between them (an empty separator joins them
+    /// directly). With `skip_empty`, empty cells take no part, so no separator is left
+    /// dangling: `"Ada", "", "Lovelace"` joined on a space is `"Ada Lovelace"`.
+    Text { separator: Arc<str>, skip_empty: bool },
+}
+
+/// Joins the cells of several columns into one field. It sits on the column whose key
+/// the result is written under, and names the others by their natural header keys, in
+/// the order their cells are joined after this column's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Combine {
+    /// Natural (snake_cased) header keys of the other columns.
+    pub with: Vec<Arc<str>>,
+    pub mode: CombineMode,
+    /// Leave the other columns in the row as fields of their own as well.
+    pub keep_sources: bool,
+    /// Positions of the `with` columns in the sheet, filled in by `resolve_columns` once
+    /// the header is known. A name that matches no column is simply not there.
+    pub(crate) indices: Vec<usize>,
+}
+
+impl Combine {
+    pub fn new(with: &[&str], mode: CombineMode) -> Self {
+        Combine { with: with.iter().map(|k| Arc::from(*k)).collect(), mode, keep_sources: false, indices: vec![] }
+    }
+
+    /// A date column and a time column as one datetime.
+    pub fn datetime(with: &str) -> Self {
+        Self::new(&[with], CombineMode::DateTime)
+    }
+
+    /// Text joined with `separator`, empty cells left out.
+    pub fn text(with: &[&str], separator: &str) -> Self {
+        Self::new(with, CombineMode::Text { separator: Arc::from(separator), skip_empty: true })
+    }
+
+    pub fn keep_sources(mut self, keep: bool) -> Self {
+        self.keep_sources = keep;
+        self
+    }
+
+    /// Where the `with` columns are, once resolved against a header.
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    pub(crate) fn set_indices(&mut self, indices: Vec<usize>) {
+        self.indices = indices;
+    }
+
+    pub fn from_json(json: &Value) -> Option<Self> {
+        let with: Vec<Arc<str>> = match json.get("with")? {
+            Value::String(one) => vec![Arc::from(one.as_str())],
+            Value::Array(many) => many.iter().filter_map(|v| v.as_str()).map(Arc::from).collect(),
+            _ => return None,
+        };
+        if with.is_empty() {
+            return None;
+        }
+        let mode = match json.get("mode").and_then(|v| v.as_str()).unwrap_or("text") {
+            "datetime" | "date_time" => CombineMode::DateTime,
+            _ => CombineMode::Text {
+                separator: Arc::from(json.get("separator").and_then(|v| v.as_str()).unwrap_or(" ")),
+                skip_empty: json.get("skip_empty").and_then(|v| v.as_bool()).unwrap_or(true),
+            },
+        };
+        let keep_sources = json.get("keep_sources").and_then(|v| v.as_bool()).unwrap_or(false);
+        Some(Combine { with, mode, keep_sources, indices: vec![] })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let with: Vec<&str> = self.with.iter().map(|k| k.as_ref()).collect();
+        match &self.mode {
+            CombineMode::DateTime => json!({ "with": with, "mode": "datetime", "keep_sources": self.keep_sources }),
+            CombineMode::Text { separator, skip_empty } => json!({
+                "with": with,
+                "mode": "text",
+                "separator": separator.as_ref(),
+                "skip_empty": skip_empty,
+                "keep_sources": self.keep_sources
+            }),
+        }
+    }
+}
+
+/// Strict reading for a column cast to a number or a boolean. Without it such a column
+/// takes the first number it can find in a text cell (`"200-400"` reads as `200`) and
+/// CSV text that is no number at all is passed through. With it, a text cell has to be
+/// a number (or a boolean) from end to end; one that is not leaves the column's own
+/// field as its `default`, or `null`, and its text can be kept elsewhere in the row:
+///
+/// * `range`: where a cell holding two numbers (`200-400`, `200–400`, `200 to 400`)
+///   goes, as `[200, 400]`;
+/// * `notes`: where any other text goes (and a range too, when `range` is not set).
+///
+/// Neither key is written in a row whose cell was read normally. With neither set the
+/// column is only strict, which with a `FilterMatch::NotEmpty` rule on its field is how
+/// rows without a valid value are left out. Columns of other formats are not affected.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mismatch {
+    pub notes: Option<KeySegment>,
+    pub range: Option<KeySegment>,
+}
+
+impl Mismatch {
+    /// Strict reading, the text of a mismatched cell being dropped.
+    pub fn strict() -> Self {
+        Self::default()
+    }
+
+    /// Strict reading, the text of a mismatched cell going to the field `key`.
+    pub fn notes(key: &str) -> Self {
+        Mismatch { notes: KeySegment::from_dot_path(key), range: None }
+    }
+
+    /// Also send a cell holding a range of two numbers to the field `key`, as a list.
+    pub fn with_range(mut self, key: &str) -> Self {
+        self.range = KeySegment::from_dot_path(key);
+        self
+    }
+
+    /// `true` for strict reading alone, or `{"notes": key, "range": key}` with either
+    /// key as a plain or dotted name, or as a tagged `KeySegment` object.
+    pub fn from_json(json: &Value) -> Option<Self> {
+        let key = |name: &str| match json.get(name) {
+            Some(Value::String(path)) => KeySegment::from_dot_path(path),
+            Some(other) => KeySegment::from_json(other),
+            None => None,
+        };
+        match json {
+            Value::Bool(true) => Some(Self::strict()),
+            Value::Object(_) => Some(Mismatch { notes: key("notes"), range: key("range") }),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "notes": self.notes.as_ref().map(|k| k.to_path()),
+            "range": self.range.as_ref().map(|k| k.to_path())
+        })
+    }
 }
 
 impl Column {
@@ -944,6 +1134,8 @@ impl Column {
             }
         }
         col.empty_output = empty_output;
+        col.combine = json.get("combine").and_then(Combine::from_json);
+        col.mismatch = json.get("mismatch").and_then(Mismatch::from_json);
         col
     }
 
@@ -975,6 +1167,36 @@ impl Column {
     pub fn set_empty_output(mut self, val: EmptyOutput) -> Self {
         self.empty_output = val;
         self
+    }
+
+    pub fn set_combine(mut self, combine: Combine) -> Self {
+        self.combine = Some(combine);
+        self
+    }
+
+    pub fn set_mismatch(mut self, mismatch: Mismatch) -> Self {
+        self.mismatch = Some(mismatch);
+        self
+    }
+
+    /// The format this column's own cell is read with. It is the column's `format`,
+    /// except in a column that joins a date and a time: there the format describes the
+    /// datetime the two make, and each cell is read as whatever it is.
+    pub fn cell_format(&self) -> Format {
+        match &self.combine {
+            Some(combine) if combine.mode == CombineMode::DateTime => Format::Auto,
+            _ => self.format.clone(),
+        }
+    }
+
+    /// Whether `mismatch` applies to this column: it is set, and the column is cast to
+    /// a number or a boolean.
+    pub fn reads_strictly(&self) -> bool {
+        self.mismatch.is_some()
+            && matches!(
+                self.format,
+                Format::Integer | Format::Decimal(_) | Format::Float | Format::Boolean | Format::Truthy | Format::TruthyCustom(_)
+            )
     }
 
     /// Whether the row-wide `RowOptionSet::omit_null_values` passes this column by: it
@@ -1030,6 +1252,8 @@ impl Column {
             datetime_mode,
             decimal_comma,
             empty_output: EmptyOutput::Auto,
+            combine: None,
+            mismatch: None,
         }
     }
 
@@ -1053,7 +1277,9 @@ impl Column {
           "default": self.default,
           "datetime_mode": self.datetime_mode.to_string(),
           "decimal_comma": self.decimal_comma,
-          "empty_output": self.empty_output.to_string()
+          "empty_output": self.empty_output.to_string(),
+          "combine": self.combine.as_ref().map(Combine::to_json),
+          "mismatch": self.mismatch.as_ref().map(Mismatch::to_json)
         })
     }
 
@@ -1078,14 +1304,40 @@ impl Column {
         } else {
             "".to_string()
         };
+        let combine_str = match &self.combine {
+            Some(combine) => {
+                let with: Vec<&str> = combine.with.iter().map(|k| k.as_ref()).collect();
+                let how = match &combine.mode {
+                    CombineMode::DateTime => "as a datetime".to_string(),
+                    CombineMode::Text { separator, .. } => format!("joined on \"{}\"", separator),
+                };
+                format!(", combined with {} {}", with.join(", "), how)
+            }
+            None => "".to_string(),
+        };
+        let mismatch_str = match &self.mismatch {
+            Some(mismatch) => {
+                let mut parts = vec![", strict".to_string()];
+                if let Some(key) = &mismatch.notes {
+                    parts.push(format!("other text to {}", key.to_path()));
+                }
+                if let Some(key) = &mismatch.range {
+                    parts.push(format!("ranges to {}", key.to_path()));
+                }
+                parts.join(", ")
+            }
+            None => "".to_string(),
+        };
         format!(
-            "\tkey {}, format {}{}{}{}{}",
+            "\tkey {}, format {}{}{}{}{}{}{}",
             self.key_name(),
             self.format,
             def_string,
             datetime_mode_str,
             comma_str,
-            source_str
+            source_str,
+            combine_str,
+            mismatch_str
         )
     }
 }

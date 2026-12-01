@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::key_segment::insert_key_segment;
+use crate::key_segment::{insert_key_segment, KeySegment};
 use crate::{Column, OptionSet, PathData, ReadMode};
 
 
@@ -343,39 +343,38 @@ pub fn to_index_map(row: &[serde_json::Value], headers: &[String], columns: Opti
     build_index_map(row, headers, columns, Some(false))
 }
 
-/// `to_index_map` with every column's key present, whatever its `empty_output` says: the
-/// row as filter rules need to see it, since a rule may test the very cell that is then
-/// left out.
-pub(crate) fn to_full_index_map(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>) -> IndexMap<String, Value> {
-    build_index_map(row, headers, columns, None)
-}
-
-/// `to_index_map` with the row-wide option applied column by column as the row is built,
-/// which is how a column on `EmptyOutput::Keep` escapes it.
-pub(crate) fn to_index_map_omitting(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>) -> IndexMap<String, Value> {
-    build_index_map(row, headers, columns, Some(true))
-}
-
 /// `omit`: `None` writes every column; `Some(rowwide)` lets each column leave itself out,
 /// those on `Auto` doing so for a blank value only where `rowwide` is set.
 fn build_index_map(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>, omit: Option<bool>) -> IndexMap<String, Value> {
+    build_index_map_with(row, headers, columns, omit, &[])
+}
+
+/// A value a column adds to the row beside its own: the column's position, where the
+/// value goes, and the value. See `Mismatch`.
+pub(crate) type ExtraValue = (usize, KeySegment, Value);
+
+/// `build_index_map`, each of `extras` being placed straight after its column's own value.
+pub(crate) fn build_index_map_with(row: &[serde_json::Value], headers: &[String], columns: Option<&[Column]>, omit: Option<bool>, extras: &[ExtraValue]) -> IndexMap<String, Value> {
     let mut hm: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     for (sub_index, hk) in headers.iter().enumerate() {
         if let Some(cell) = row.get(sub_index) {
             let column = columns.and_then(|cols| cols.get(sub_index));
             // left out before it is placed, so a nested object or list that would have
             // held only this value is never started
-            if let Some(rowwide) = omit {
+            let left_out = omit.is_some_and(|rowwide| {
                 let blank = cell.is_null() || cell.as_str().is_some_and(str::is_empty);
-                if column.map_or(rowwide && blank, |c| c.leaves_out(cell, rowwide)) {
-                    continue;
+                column.map_or(rowwide && blank, |c| c.leaves_out(cell, rowwide))
+            });
+            if !left_out {
+                match column.and_then(|c| c.key.as_ref()) {
+                    Some(key_segment) => insert_key_segment(&mut hm, key_segment, cell.to_owned()),
+                    None => {
+                        hm.insert(hk.to_owned(), cell.to_owned());
+                    }
                 }
             }
-            match column.and_then(|c| c.key.as_ref()) {
-                Some(key_segment) => insert_key_segment(&mut hm, key_segment, cell.to_owned()),
-                None => {
-                    hm.insert(hk.to_owned(), cell.to_owned());
-                }
+            for (_, key_segment, value) in extras.iter().filter(|(at, _, _)| *at == sub_index) {
+                insert_key_segment(&mut hm, key_segment, value.to_owned());
             }
         }
     }

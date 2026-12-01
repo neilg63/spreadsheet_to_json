@@ -158,6 +158,70 @@ For `skip`, what counts as no value follows the `format`:
 A `default` is the column's own answer to an empty cell: `omit_null_values` never
 applies to a column that has one. Filter rules run before any column is left out and still see it.
 
+### Joining columns: `combine`
+
+A column can take the cells of other columns and write one value under its own key.
+The other columns are named by their header keys and are left out of the row unless
+`keep_sources` is set.
+
+```rust
+// a date column and a time column as one datetime: "2026-07-19T14:30:00.000Z"
+Column::from_source_key_with_format("day", Some("starts_at"), Format::Auto, None, DateTimeMode::Full, false)
+    .set_combine(Combine::datetime("start"));
+
+// text joined on a space, empty cells left out: "Ada Lovelace", not "Ada  Lovelace"
+Column::from_source_key_with_format("first", Some("name"), Format::Text, None, DateTimeMode::Full, false)
+    .set_combine(Combine::text(&["middle", "last"], " "));
+```
+
+As JSON: `"combine": {"with": "start", "mode": "datetime"}` or
+`"combine": {"with": ["middle", "last"], "separator": " ", "skip_empty": true, "keep_sources": false}`.
+
+- `datetime`: either column may hold the date. A date with no time is midnight; a time
+  with no date is `null`. `Format::DateTimeSimple` on the column drops the milliseconds and `Z`.
+  The time is read as it is typed: `17:45`, `9:5`, `5:45 PM`, `3pm`, `12.30 a.m.`, `11.47`
+  or `0930`. A cell that is not a time of day (`27:45`, `11.77`, `noon`) leaves the date at midnight.
+- `text`: an empty `separator` joins the cells directly. With `skip_empty: false` every
+  cell takes its place, so `020`, `7946` and an empty cell joined on `-` give `020-7946-`.
+
+### Splitting a cell into named parts
+
+Where `text[](,)` splits a cell into a list, names in braces make it an object:
+`int{width height}(x)` turns `1024x800` into `{"width": 1024, "height": 800}`. The
+names are separated by spaces, commas or semicolons, and the separator in parentheses
+is a comma when left out. The cell is split into at most as many pieces as there are
+names, so the last name takes the rest (`text{first last}( )` gives `Ada King Lovelace`
+a `last` of `King Lovelace`); a name with no piece is `null`. With no format before the
+brace, a piece that is a number is a number and anything else is text.
+
+### Cells that are not of the column's type: `mismatch`
+
+A column cast to a number normally takes the first number it finds in a text cell, so
+`200-400` reads as `200`. With `mismatch` set the column is read strictly: a text cell
+has to be a number (or, in a boolean column, a boolean) from end to end. One that is
+not leaves the column's own field as its `default`, or `null`, and its text can go to
+other fields:
+
+```rust
+Column::from_source_key_with_format("population", Some("pop"), Format::Integer, None, DateTimeMode::Full, false)
+    .set_mismatch(Mismatch::notes("pop_notes").with_range("pop_range"));
+```
+
+| cell | row |
+|---|---|
+| `2400` | `{"pop": 2400}` |
+| `1,250` | `{"pop": 1250}` |
+| `unknown` | `{"pop": null, "pop_notes": "unknown"}` |
+| `200-400`, `200 to 400` | `{"pop": null, "pop_range": [200, 400]}` |
+
+As JSON: `"mismatch": {"notes": "pop_notes", "range": "pop_range"}`, or `"mismatch": true`
+for strict reading alone. The two fields are only written in rows that need them, and
+are not in the header list.
+
+To leave out rows that have no valid value, read the column strictly and add a
+`FilterMatch::NotEmpty` rule on its field: `unknown`, `200-400` and an empty cell are
+then all `null` there and the row is dropped.
+
 #### To do
 More details of options to come.
 

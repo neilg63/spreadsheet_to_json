@@ -10,6 +10,7 @@ pub mod round_decimal;
 pub mod error;
 pub mod key_segment;
 pub mod filter;
+mod row_rules;
 
 // make tokio available to implementers if not imported directly
 pub use options::*;

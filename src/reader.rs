@@ -13,7 +13,6 @@ use crate::data_set::*;
 use crate::detect::{resolve_header_and_data_rows, DETECT_SAMPLE_SIZE};
 use crate::error::GenericError;
 use alphanumeric::*;
-use simple_string_patterns::SimpleMatch;
 use crate::headers::*;
 use crate::helpers::{float_value, rounded_value};
 use crate::helpers::string_value;
@@ -26,7 +25,8 @@ use crate::Format;
 use crate::OptionSet;
 use crate::PathData;
 use crate::RowOptionSet;
-use fuzzy_datetime::{fuzzy_to_date_string, fuzzy_to_datetime_string_opts, iso_fuzzy_to_date_string, iso_fuzzy_to_datetime_string};
+use crate::row_rules::{apply_row_rules, fails_strict};
+use fuzzy_datetime::{fuzzy_to_date_string, fuzzy_to_datetime_string_opts, fuzzy_to_datetime_string_with_time_opts, fuzzy_to_time_string, iso_fuzzy_to_date_string, iso_fuzzy_to_datetime_string, TimeOptions};
 
 /// Callback invoked once per row when saving asynchronously (e.g. --deferred mode)
 pub type SaveRowFn = Box<dyn Fn(IndexMap<String, Value>) -> Result<(), GenericError> + Send + Sync>;
@@ -619,17 +619,14 @@ pub async fn read_csv_core<'a>(
 fn finalize_row(values: &[Value], headers: &[String], opts: &RowOptionSet) -> Option<IndexMap<String, Value>> {
     let columns = Some(opts.columns.as_slice());
     let keeps = opts.omit_null_values && opts.columns.iter().any(Column::holds_against_rowwide);
-    let build = |values: &[Value]| {
-        if keeps {
-            to_index_map_omitting(values, headers, columns)
-        } else {
-            to_index_map(values, headers, columns)
-        }
-    };
+    // columns joined into one, and cells that are not of their column's type moved aside
+    let (values, extras) = apply_row_rules(values, opts);
+    let values: &[Value] = &values;
+    let build = |values: &[Value]| build_index_map_with(values, headers, columns, Some(keeps), &extras);
     let mut row_map = match &opts.filter_rules {
         Some(rules) => {
             // the rules see every column, including those about to be left out
-            let full = to_full_index_map(values, headers, columns);
+            let full = build_index_map_with(values, headers, columns, None, &extras);
             if !rules.evaluate(&full) {
                 return None;
             }
@@ -684,7 +681,7 @@ fn workbook_row_to_values(row: &[Data], opts: &RowOptionSet) -> Vec<Value> {
 /// Convert a spreadsheet data cell to a polymorphic serde_json::Value object
 fn workbook_cell_to_value(cell: &Data, opts: &RowOptionSet, c_index: usize) -> Value {
     let col = opts.column(c_index);
-    let format = col.map_or(Format::Auto, |c| c.format.to_owned());
+    let format = col.map_or(Format::Auto, |c| c.cell_format());
     let def_val = col.and_then(|c| c.default.clone());
     let col_mode = col.map_or(DateTimeMode::Full, |c| c.datetime_mode);
 
@@ -696,6 +693,11 @@ fn workbook_cell_to_value(cell: &Data, opts: &RowOptionSet, c_index: usize) -> V
         Data::DateTimeIso(d) => process_iso_datetime_value(d, def_val, mode),
         Data::DateTime(d) => process_excel_datetime_value(d, def_val, mode),
         Data::Bool(b) => Value::Bool(*b),
+        // a strictly read column hands text that is not of its type on as it is, for
+        // the row to set aside -- see `Mismatch`
+        Data::String(s) if col.is_some_and(|c| c.reads_strictly() && fails_strict(s, &format, c.decimal_comma || opts.decimal_comma)) => {
+            Value::String(s.to_owned())
+        }
         Data::String(s) => process_string_value(s, format, def_val),
         // a text column always gives text: an empty cell is an empty string there, as it
         // already is in CSV, so that what reads the rows can count on a string
@@ -714,7 +716,7 @@ fn workbook_cell_to_value(cell: &Data, opts: &RowOptionSet, c_index: usize) -> V
 /// cells that are already genuine datetimes -- see `Column::datetime_mode`'s doc
 /// comment). Anything else falls back to the row-wide default. No override anywhere
 /// means the full datetime.
-fn resolve_datetime_mode(format: &Format, col_mode: DateTimeMode, row_mode: DateTimeMode) -> DateTimeMode {
+pub(crate) fn resolve_datetime_mode(format: &Format, col_mode: DateTimeMode, row_mode: DateTimeMode) -> DateTimeMode {
     match format {
         Format::Date => DateTimeMode::DateOnly,
         Format::Time => DateTimeMode::TimeOnly,
@@ -800,7 +802,7 @@ fn process_iso_datetime_value(dt_str: &str, def_val: Option<Value>, mode: DateTi
 /// has no time-only concept by design (it stays scoped to date/datetime completion and
 /// order-guessing); this is purely string surgery on its output for
 /// Format::Time/Format::Hm/--time-only/--hm-only, not a new parsing capability.
-fn extract_time_portion(full_datetime_str: &str, hm_only: bool) -> Option<String> {
+pub(crate) fn extract_time_portion(full_datetime_str: &str, hm_only: bool) -> Option<String> {
     let time_part = full_datetime_str.split('T').nth(1)?;
     let time_part = time_part.trim_end_matches('Z');
     let len = if hm_only { 5 } else { 8 };
@@ -811,7 +813,7 @@ fn extract_time_portion(full_datetime_str: &str, hm_only: bool) -> Option<String
 /// string like "2023-06-15T10:17:00.000Z", leaving "2023-06-15T10:17:00" -- for
 /// Format::DateTimeSimple/--simple, where the millisecond precision and JS-interop-style
 /// trailing Z (both there for the default Full mode) are unwanted noise.
-fn simplify_datetime_string(full_datetime_str: &str) -> String {
+pub(crate) fn simplify_datetime_string(full_datetime_str: &str) -> String {
     let trimmed = full_datetime_str.trim_end_matches('Z');
     match trimmed.split_once('.') {
         Some((base, _)) => base.to_string(),
@@ -826,7 +828,7 @@ fn simplify_datetime_string(full_datetime_str: &str) -> String {
 /// even reaches order-guessing, since an explicit splitter was already given). The output
 /// shape is always the same canonical "YYYY-MM-DD" regardless of the input's order or
 /// separator -- only what's *accepted* as input is more flexible, not what's produced.
-fn guess_date_string(value: &str) -> Option<String> {
+pub(crate) fn guess_date_string(value: &str) -> Option<String> {
     fuzzy_to_date_string(value, None)
 }
 
@@ -834,89 +836,54 @@ fn guess_date_string(value: &str) -> Option<String> {
 /// canonical "YYYY-MM-DDTHH:MM:SS.mmmZ" shape `iso_fuzzy_to_datetime_string` also
 /// produces, just with flexible input-side order/separator guessing instead of a forced
 /// YMD + '-' assumption.
-fn guess_datetime_string(value: &str) -> Option<String> {
-    fuzzy_to_datetime_string_opts(value, 'T', None, Some(':'), true)
+///
+/// The time after the date is read as it is typed -- with AM or PM (`19/07/2026 5:45 PM`),
+/// with dots (`2026-07-19 11.47`), run together (`2026-07-19 0930`) or with a short
+/// fraction of a second -- by fuzzy-datetime's `TimeOptions::clock()`. What that does
+/// not read (a time with a zone after it, say) is left to the ISO-style reader, as
+/// before.
+pub(crate) fn guess_datetime_string(value: &str) -> Option<String> {
+    fuzzy_to_datetime_string_with_time_opts(value, None, TimeOptions::clock())
+        .or_else(|| fuzzy_to_datetime_string_opts(value, 'T', None, Some(':'), true))
 }
 
-/// Recognizes a string that's already plausibly just a bare time -- colon-separated
-/// ("11:39") or dot-separated ("12.30", the common case where a user typed a time with
-/// '.' instead of ':' and the cell was explicitly text-formatted, so Excel/Sheets never
-/// got the chance to convert it to a float; a string never loses the trailing-zero
-/// information a float would, so unlike decimal_to_hm_string below, no numeric
-/// reconstruction is needed here, just a separator swap). Only ever consulted as a
-/// fallback once iso_fuzzy_to_datetime_string has already failed to parse the string as
-/// a full datetime (see the callers below), so a genuine full datetime string -- which
-/// always succeeds there first -- never reaches this at all; there's no risk of
-/// misclassifying one.
+/// A time written on its own, with no date: `11:39`, `9:5:3`, `12.30`, `0930`, `3pm`,
+/// `2:30 PM`, `12.30 a.m.`. Only consulted once `guess_datetime_string` has failed to
+/// read the cell as a date with a time.
 ///
-/// '.' is swapped for ':' first (a no-op if there wasn't one), then the individual
-/// components are extracted directly as integers via `to_numbers::<u8>()` -- no regex,
-/// no manual splitting -- and accepted as a plausible 2- or 3-part hh:mm(:ss) shape,
-/// reformatted with zero-padding. Minutes/seconds are bounded to < 60 (always true
-/// regardless of what the hours represent), but hours are *not* capped at < 24: a "time"
-/// column is just as often a duration (elapsed hours, a race/video/timesheet total) as a
-/// time-of-day, and durations routinely exceed 23 hours (e.g. "27:45:00") -- there's no
-/// way to tell which one a given column means from the value alone, so this doesn't
-/// guess and reject perfectly valid durations. An explicit Format::Time/Format::Hm
-/// override is still "I know this is a time" -- a well-formed hh:mm(:ss) shape is
-/// trusted -- but a clearly-implausible one ("11:60") or anything that isn't 2-3 numeric
-/// parts is rejected rather than passed through as a bogus result.
+/// A time of day is read by fuzzy-datetime (`TimeOptions::clock()`), which takes dots
+/// for colons, AM and PM in any form, and no leading zeros, and turns down what is out
+/// of range (`11:60`) or has other text in it (`2h45m`). AM or PM after a
+/// twenty-four-hour time it agrees with (`14:00pm`) is passed over; one that
+/// contradicts the hour (`14:00am`) is not a time.
 ///
-/// A trailing AM/PM marker is the one exception: it's detected up front via
-/// `ends_with_ci`, and once detected the hour is reinterpreted as 12-hour-clock (1-12)
-/// rather than rejected outright -- "12:45am" is 00:45, "2:30pm" is 14:30, "12:00pm" (noon)
-/// stays 12. An hour outside 1-12 alongside an am/pm marker ("14:00pm") isn't genuine
-/// 12-hour notation at all -- the 12-hour clock never produces those values -- so rather
-/// than treating it as contradictory and rejecting it, the hour is trusted as already
-/// being literal 24-hour and the (redundant) suffix is simply dropped: "14:00pm" is
-/// "14:00". This is consistent, if non-standard, data entry (some spreadsheet sources
-/// append am/pm out of habit regardless of hour), not the malformed/mistaken-type case
-/// this function otherwise sanitizes against.
+/// The seconds are given only where they were written, so `11:39` stays `11:39` and
+/// `9:5:3` is `09:05:03`.
 ///
-/// Any OTHER letters -- a duration-unit suffix ("2h45m"), stray text -- still reject
-/// outright before ever calling to_numbers(). `to_numbers()` silently discards non-digit
-/// characters, so without this guard "2h45m" would extract as [2, 45] and format as
-/// "02:45" -- not a rejection, a *wrong* answer indistinguishable from a correct one.
-fn parse_bare_time_string(value: &str) -> Option<String> {
-    let has_am_suffix = value.ends_with_ci("am");
-    let has_pm_suffix = !has_am_suffix && value.ends_with_ci("pm");
-    let is_12_hour = has_am_suffix || has_pm_suffix;
-
-    if !is_12_hour && value.has_alphabetic() {
+/// A "time" column is as often a duration (elapsed hours, a race or timesheet total) as
+/// a time of day, and a duration may run past 23 hours. So what is not a time of day,
+/// but is two or three numbers with minutes and seconds under 60 and no letters
+/// (`27:45:00`, `100:00`), is still given, zero-padded.
+pub(crate) fn parse_bare_time_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    // a number of one or two digits on its own says too little to be taken for an hour
+    if value.len() <= 2 && value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-
-    // Strip the am/pm suffix itself before extraction -- to_numbers() happens to treat
-    // any letter as a boundary and skip it anyway, but stripping explicitly here doesn't
-    // depend on that being true of every input shape or future version of to_numbers().
-    let numeric_part = if is_12_hour {
-        value[..value.len() - 2].trim_end()
-    } else {
-        value
-    };
-
-    let numbers: Vec<u8> = numeric_part.replace('.', ":").to_numbers();
-
-    let resolve_hour = |hrs: u8| -> u8 {
-        if !is_12_hour || !(1..=12).contains(&hrs) {
-            // Not ambiguous 12-hour notation -- either no am/pm marker at all, or an
-            // hour a real 12-hour clock could never produce -- so the hour is used as
-            // literally given and any am/pm marker present is redundant, not corrective.
-            return hrs;
-        }
-        match (has_am_suffix, hrs) {
-            (true, 12) => 0,        // 12am -> midnight
-            (true, _) => hrs,       // 1am-11am unchanged
-            (false, 12) => 12,      // 12pm -> noon, unchanged
-            (false, _) => hrs + 12, // 1pm-11pm -> +12
-        }
-    };
-
+    if let Some(time) = fuzzy_to_time_string(value, TimeOptions::clock()) {
+        // the digits and separators, without any AM or PM after them
+        let body = value.trim_end_matches(|c: char| c.is_alphabetic() || c == '.' || c.is_whitespace());
+        let separators = body.matches([':', '.']).count();
+        let seconds_written = separators >= 2 || (separators == 0 && body.len() == 6);
+        return Some(if seconds_written { time } else { time[..5].to_string() });
+    }
+    if value.has_alphabetic() {
+        return None;
+    }
+    let numbers: Vec<u8> = value.replace('.', ":").to_numbers();
     match numbers.as_slice() {
-        [hrs, mins] if *mins < 60 => Some(format!("{:02}:{:02}", resolve_hour(*hrs), mins)),
-        [hrs, mins, secs] if *mins < 60 && *secs < 60 => {
-            Some(format!("{:02}:{:02}:{:02}", resolve_hour(*hrs), mins, secs))
-        }
+        [hrs, mins] if *mins < 60 => Some(format!("{:02}:{:02}", hrs, mins)),
+        [hrs, mins, secs] if *mins < 60 && *secs < 60 => Some(format!("{:02}:{:02}:{:02}", hrs, mins, secs)),
         _ => None,
     }
 }
@@ -943,7 +910,7 @@ fn parse_bare_time_string(value: &str) -> Option<String> {
 /// rather than growing unbounded. A genuine decimal quantity like a price or percentage
 /// (e.g. 12.75) is still correctly left alone by the minutes check. HH:MM only,
 /// deliberately -- there's no way to recover seconds from a single decimal fraction.
-fn decimal_to_hm_string(value: f64) -> Option<String> {
+pub(crate) fn decimal_to_hm_string(value: f64) -> Option<String> {
     if value < 0.0 {
         return None;
     }
@@ -992,6 +959,7 @@ fn process_string_value(value: &str, format: Format, def_val: Option<Value>) -> 
                 .or_else(|| parse_bare_time_string(s))
         }),
         Format::Array(element_format, separator) => process_array_value(value, &element_format, &separator),
+        Format::Parts(element_format, names, separator) => process_parts_value(value, &element_format, &names, &separator, def_val),
         _ => Value::String(value.to_owned()),
     }
 }
@@ -1014,7 +982,7 @@ where
 /// `E`, and an exponent, with optional signs), so `3e` and `e5` are not numbers, and
 /// neither is anything too large for an `f64`. With `decimal_comma`, the mantissa's
 /// decimal mark is a comma: `1,5e3`.
-fn parse_scientific(text: &str, decimal_comma: bool) -> Option<f64> {
+pub(crate) fn parse_scientific(text: &str, decimal_comma: bool) -> Option<f64> {
     let text = text.trim();
     let (mantissa, exponent) = text.split_once(['e', 'E'])?;
     let mark = if decimal_comma { ',' } else { '.' };
@@ -1081,6 +1049,43 @@ fn process_array_value(value: &str, element_format: &Format, separator: &str) ->
     )
 }
 
+/// Splits `value` on `separator` into at most as many pieces as there are `names` and
+/// gives each piece its name, formatted as `element_format` the way a list's elements
+/// are: `"1024x800"` with `width`, `height` and `x` is `{"width": 1024, "height": 800}`.
+/// The last name takes whatever is left of the cell; a name with no piece is `null`.
+/// An empty cell is the column's default, or `null`, rather than an object of nulls.
+/// Under `Format::Auto` a piece that is a number from end to end is a number.
+fn process_parts_value(value: &str, element_format: &Format, names: &[std::sync::Arc<str>], separator: &str, def_val: Option<Value>) -> Value {
+    if value.trim().is_empty() {
+        return def_val.unwrap_or(Value::Null);
+    }
+    let mut pieces: Vec<&str> = if separator.is_empty() {
+        vec![value]
+    } else {
+        value.splitn(names.len(), separator).collect()
+    };
+    pieces.resize(names.len(), "");
+    let object = names
+        .iter()
+        .zip(pieces)
+        .map(|(name, piece)| {
+            let piece = piece.trim();
+            let part = if piece.is_empty() {
+                Value::Null
+            } else {
+                match element_format {
+                    Format::Auto => crate::row_rules::strict_number(piece, false)
+                        .and_then(|n| if n.fract() == 0.0 { Number::from_i128(n as i128) } else { Number::from_f64(n) })
+                        .map_or_else(|| Value::String(piece.to_string()), Value::Number),
+                    other => process_string_value(piece, other.clone(), None),
+                }
+            };
+            (name.to_string(), part)
+        })
+        .collect::<serde_json::Map<String, Value>>();
+    Value::Object(object)
+}
+
 // Convert csv rows to value
 fn csv_row_result_to_values(
     result: Result<StringRecord, csv::Error>,
@@ -1102,7 +1107,7 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
     // clean cell to check if it's numeric
     let col = opts.column(index);
     let (fmt, euro_num_mode) = if let Some(c) = col {
-        (c.format.clone(), c.decimal_comma)
+        (c.cell_format(), c.decimal_comma)
     } else {
         (Format::Auto, opts.decimal_comma)
     };
@@ -1118,7 +1123,22 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
             return default;
         }
     }
+    // a strictly read column hands text that is not of its type on as it is, for the row
+    // to set aside -- see `Mismatch`
+    if col.is_some_and(|c| c.reads_strictly()) {
+        if fails_strict(cell, &fmt, euro_num_mode) {
+            return Value::String(cell.to_string());
+        }
+        // what is left is a number or a boolean from end to end; a CSV boolean cell
+        // under a custom rule set has no other route to it
+        if let Format::TruthyCustom(rules) = &fmt {
+            return process_truthy_value(cell, def_val, |v, _| v.is_truthy_custom(rules));
+        }
+    }
     match fmt {
+        // a text column gives the cell as it is written: without this the sniffing
+        // below made a number of "7946" and, finding no number in "020", a null
+        Format::Text => return Value::String(cell.to_string()),
         Format::Date => return process_date_value(cell, def_val, guess_date_string),
         Format::DateTime => return process_date_value(cell, def_val, guess_datetime_string),
         Format::DateTimeSimple => {
@@ -1146,6 +1166,9 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
         // *first* match and would silently drop everything after the first separator.
         Format::Array(ref element_format, ref separator) => {
             return process_array_value(cell, element_format, separator)
+        }
+        Format::Parts(ref element_format, ref names, ref separator) => {
+            return process_parts_value(cell, element_format, names, separator, def_val)
         }
         _ => {}
     }
@@ -1177,7 +1200,19 @@ fn csv_cell_to_json_value(cell: &str, opts: &RowOptionSet, index: usize) -> Valu
     };
     let mut new_cell = Value::Null;
     if !num_cell.is_empty() && num_cell.is_numeric() {
-        if let Ok(float_val) = serde_json::Number::from_str(&num_cell) {
+        // Digits JSON will not take as a number -- a leading zero, as in the dialling
+        // code "020" or the reference "007" -- are text in a column that has not been
+        // cast to a number, where they used to be lost as a null. A column that has is
+        // read as the number they spell.
+        let as_number = serde_json::Number::from_str(&num_cell).ok().or_else(|| {
+            matches!(fmt, Format::Integer | Format::Decimal(_) | Format::Float)
+                .then(|| num_cell.parse::<f64>().ok().and_then(Number::from_f64))
+                .flatten()
+        });
+        if as_number.is_none() {
+            return Value::String(cell.to_string());
+        }
+        if let Some(float_val) = as_number {
             match fmt {
                 Format::Integer => {
                     // as_i128() only succeeds for Numbers that are already integer-valued
@@ -2278,6 +2313,39 @@ mod tests {
         assert_eq!(parse_bare_time_string("14:00pm"), Some("14:00".to_string()));
         assert_eq!(parse_bare_time_string("14:30pm"), Some("14:30".to_string()));
         assert_eq!(parse_bare_time_string("0:30am"), Some("00:30".to_string()));
+    }
+
+    #[test]
+    fn test_parse_bare_time_string_reads_a_time_of_day_as_it_is_typed() {
+        // the hour alone with AM or PM, and AM or PM written with dots
+        assert_eq!(parse_bare_time_string("3pm"), Some("15:00".to_string()));
+        assert_eq!(parse_bare_time_string("3 PM"), Some("15:00".to_string()));
+        assert_eq!(parse_bare_time_string("12.30 a.m."), Some("00:30".to_string()));
+        assert_eq!(parse_bare_time_string("9:05:07 p.m."), Some("21:05:07".to_string()));
+        // hours and minutes run together, with or without seconds
+        assert_eq!(parse_bare_time_string("0930"), Some("09:30".to_string()));
+        assert_eq!(parse_bare_time_string("093015"), Some("09:30:15".to_string()));
+        // a fraction of a second is kept
+        assert_eq!(parse_bare_time_string("17:45:30.5"), Some("17:45:30.5".to_string()));
+        // AM or PM that contradicts a twenty-four-hour time is not a time
+        assert_eq!(parse_bare_time_string("14:00am"), None);
+        assert_eq!(parse_bare_time_string("0:30pm"), None);
+    }
+
+    #[test]
+    fn test_a_date_with_a_time_as_typed_is_read_in_one_cell() {
+        let read = |text: &str, format: Format| process_string_value(text, format, None);
+        assert_eq!(read("19/07/2026 5:45 PM", Format::DateTime), Value::String("2026-07-19T17:45:00.000Z".to_string()));
+        assert_eq!(read("19/07/2026 5:45 PM", Format::DateTimeSimple), Value::String("2026-07-19T17:45:00".to_string()));
+        assert_eq!(read("19/07/2026 5:45 PM", Format::Time), Value::String("17:45:00".to_string()));
+        assert_eq!(read("19/07/2026 5:45 PM", Format::Hm), Value::String("17:45".to_string()));
+        assert_eq!(read("2026-07-19 11.47", Format::DateTimeSimple), Value::String("2026-07-19T11:47:00".to_string()));
+        assert_eq!(read("2026-07-19 0930", Format::DateTimeSimple), Value::String("2026-07-19T09:30:00".to_string()));
+        assert_eq!(read("2026-07-19 3pm", Format::DateTimeSimple), Value::String("2026-07-19T15:00:00".to_string()));
+        // a short fraction of a second is no longer lost with its seconds
+        assert_eq!(read("2026-07-19 17:45:30.5", Format::DateTime), Value::String("2026-07-19T17:45:30.500Z".to_string()));
+        // a zone after the time is still passed over, as before
+        assert_eq!(read("2026-07-19 17:45:00+01:00", Format::DateTimeSimple), Value::String("2026-07-19T17:45:00".to_string()));
     }
 
     #[test]
